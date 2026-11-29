@@ -556,4 +556,248 @@ describe("OneBotAdapter", () => {
 
         nc.dispose();
     });
+
+    it("should expand merged forward messages into readable text", async () => {
+        const nc = makeNC();
+        const events = captureEvents(nc);
+        const adapter = new OneBotAdapter(makeConfig(), nc);
+        const forwardCalls: Array<Record<string, unknown>> = [];
+
+        // @ts-expect-error - override private method for focused ingress test
+        adapter.callAction = async (action: string, params: Record<string, unknown>) => {
+            if (action === "get_group_info") return { group_id: 42, group_name: "Test QQ Group" };
+            if (action === "get_forward_msg") {
+                forwardCalls.push(params);
+                return {
+                    messages: [
+                        {
+                            sender: { user_id: 111, nickname: "张三" },
+                            time: 1770000000,
+                            message: [{ type: "text", data: { text: "第一行" } }],
+                        },
+                        {
+                            sender: { user_id: 222, nickname: "李四" },
+                            time: 1770000001,
+                            message: [
+                                { type: "text", data: { text: "看图 " } },
+                                { type: "image", data: { file: "a.jpg", url: "https://cdn.example.test/a.jpg" } },
+                                { type: "face", data: { id: "14", result: "微笑" } },
+                            ],
+                        },
+                    ],
+                };
+            }
+            throw new Error(`unexpected action: ${action}`);
+        };
+
+        // NapCat/Katheryne 实际推送的合并转发事件：forward 段只带 id
+        // @ts-expect-error - invoke private websocket handler for ingress normalization
+        adapter.handleWsMessage(JSON.stringify({
+            post_type: "message",
+            self_id: "123456789",
+            message_type: "group",
+            group_id: 42,
+            user_id: 777,
+            message_id: "7713497531190942714",
+            time: 1770000000,
+            sender: { user_id: 777, nickname: "Alice" },
+            message: [{ type: "forward", data: { id: "7713497531190942714", res_id: "0IQ8Kpcdoc8PA+8m" } }],
+            raw_message: "[CQ:forward,id=7713497531190942714]",
+        }));
+        await waitForAsyncHandlers();
+
+        assert.deepEqual(forwardCalls, [{ id: "7713497531190942714" }]);
+        assert.equal(events.length, 1);
+        assert.equal(
+            events[0].text,
+            "[合并转发]\n张三: 第一行\n李四: 看图 [📷 图片][🎭 QQ表情:微笑]",
+        );
+        // 原始段仍然保留在 payload 里，agent 仍能看到 forward id
+        assert.deepEqual(events[0].messageSegments, [
+            { type: "forward", data: { id: "7713497531190942714", res_id: "0IQ8Kpcdoc8PA+8m" } },
+        ]);
+        // 转发内的图片不应被当成本条消息的媒体去下载
+        assert.equal(events[0].mediaInfo, undefined);
+
+        nc.dispose();
+    });
+
+    it("should degrade to a placeholder when get_forward_msg fails", async () => {
+        const nc = makeNC();
+        const events = captureEvents(nc);
+        const adapter = new OneBotAdapter(makeConfig(), nc);
+
+        // @ts-expect-error - override private method for focused ingress test
+        adapter.callAction = async (action: string) => {
+            if (action === "get_group_info") return { group_id: 42, group_name: "Test QQ Group" };
+            if (action === "get_forward_msg") throw new Error("get_forward_msg boom");
+            throw new Error(`unexpected action: ${action}`);
+        };
+
+        // @ts-expect-error - invoke private websocket handler for ingress normalization
+        adapter.handleWsMessage(JSON.stringify({
+            post_type: "message",
+            self_id: "123456789",
+            message_type: "group",
+            group_id: 42,
+            user_id: 777,
+            message_id: 9003,
+            time: 1770000000,
+            sender: { user_id: 777, nickname: "Alice" },
+            message: [{ type: "forward", data: { id: "broken-forward-id" } }],
+        }));
+        await waitForAsyncHandlers();
+
+        assert.equal(events.length, 1);
+        assert.equal(events[0].text, "[合并转发]");
+
+        nc.dispose();
+    });
+
+    it("should cap nested forward depth and expand both node payload shapes", async () => {
+        const nc = makeNC();
+        const events = captureEvents(nc);
+        const adapter = new OneBotAdapter(makeConfig(), nc);
+        const forwardIds: string[] = [];
+
+        // @ts-expect-error - override private method for focused ingress test
+        adapter.callAction = async (action: string, params: Record<string, unknown>) => {
+            if (action === "get_group_info") return { group_id: 42, group_name: "Test QQ Group" };
+            if (action === "get_forward_msg") {
+                const id = String(params.id);
+                forwardIds.push(id);
+                // data.message[] 的 node 形式
+                if (id === "f1") {
+                    return {
+                        message: [{
+                            type: "node",
+                            data: {
+                                nickname: "甲",
+                                content: [
+                                    { type: "text", data: { text: "外层" } },
+                                    { type: "forward", data: { id: "f2" } },
+                                ],
+                            },
+                        }],
+                    };
+                }
+                // data.messages[] 的扁平形式
+                if (id === "f2") {
+                    return { messages: [{ sender: { user_id: 2, nickname: "乙" }, message: [{ type: "forward", data: { id: "f3" } }] }] };
+                }
+                if (id === "f3") {
+                    return { messages: [{ sender: { user_id: 3, nickname: "丙" }, message: [{ type: "forward", data: { id: "f4" } }] }] };
+                }
+                throw new Error(`forward depth limit exceeded: ${id}`);
+            }
+            throw new Error(`unexpected action: ${action}`);
+        };
+
+        // @ts-expect-error - invoke private websocket handler for ingress normalization
+        adapter.handleWsMessage(JSON.stringify({
+            post_type: "message",
+            self_id: "123456789",
+            message_type: "group",
+            group_id: 42,
+            user_id: 777,
+            message_id: 9004,
+            time: 1770000000,
+            sender: { user_id: 777, nickname: "Alice" },
+            message: [{ type: "forward", data: { id: "f1" } }],
+        }));
+        await waitForAsyncHandlers();
+
+        // 顶层 + 2 层嵌套展开，第 4 层不再调用 API
+        assert.deepEqual(forwardIds, ["f1", "f2", "f3"]);
+        assert.equal(events.length, 1);
+        assert.equal(events[0].text.includes("甲: 外层"), true);
+        assert.equal(events[0].text.includes("丙: [合并转发]"), true);
+
+        nc.dispose();
+    });
+
+    it("should cap the number of expanded forward nodes", async () => {
+        const nc = makeNC();
+        const events = captureEvents(nc);
+        const adapter = new OneBotAdapter(makeConfig(), nc);
+
+        // @ts-expect-error - override private method for focused ingress test
+        adapter.callAction = async (action: string) => {
+            if (action === "get_group_info") return { group_id: 42, group_name: "Test QQ Group" };
+            if (action === "get_forward_msg") {
+                return {
+                    messages: Array.from({ length: 25 }, (_, index) => ({
+                        sender: { user_id: index, nickname: `成员${index}` },
+                        message: [{ type: "text", data: { text: `第${index}条` } }],
+                    })),
+                };
+            }
+            throw new Error(`unexpected action: ${action}`);
+        };
+
+        // @ts-expect-error - invoke private websocket handler for ingress normalization
+        adapter.handleWsMessage(JSON.stringify({
+            post_type: "message",
+            self_id: "123456789",
+            message_type: "group",
+            group_id: 42,
+            user_id: 777,
+            message_id: 9005,
+            time: 1770000000,
+            sender: { user_id: 777, nickname: "Alice" },
+            message: [{ type: "forward", data: { id: "long-forward" } }],
+        }));
+        await waitForAsyncHandlers();
+
+        const text = String(events[0].text);
+        assert.equal(text.includes("成员19: 第19条"), true);
+        assert.equal(text.includes("成员20:"), false);
+        assert.equal(text.includes("…（还有 5 条未展开）"), true);
+
+        nc.dispose();
+    });
+
+    it("should fall back to placeholders for unrecognized segments instead of empty text", async () => {
+        const nc = makeNC();
+        const events = captureEvents(nc);
+        const adapter = new OneBotAdapter(makeConfig(), nc);
+
+        // @ts-expect-error - override private method for focused ingress test
+        adapter.callAction = async (action: string) => {
+            if (action === "get_group_info") return { group_id: 42, group_name: "Test QQ Group" };
+            throw new Error(`unexpected action: ${action}`);
+        };
+
+        // @ts-expect-error - invoke private websocket handler for ingress normalization
+        adapter.handleWsMessage(JSON.stringify({
+            post_type: "message",
+            self_id: "123456789",
+            message_type: "group",
+            group_id: 42,
+            user_id: 777,
+            message_id: 9006,
+            time: 1770000000,
+            sender: { user_id: 777, nickname: "Alice" },
+            message: [{ type: "json", data: { data: "{\"app\":\"com.tencent.miniapp\"}" } }],
+        }));
+        // @ts-expect-error - invoke private websocket handler for ingress normalization
+        adapter.handleWsMessage(JSON.stringify({
+            post_type: "message",
+            self_id: "123456789",
+            message_type: "group",
+            group_id: 42,
+            user_id: 777,
+            message_id: 9007,
+            time: 1770000001,
+            sender: { user_id: 777, nickname: "Alice" },
+            message: [{ type: "unknown_future_segment", data: {} }],
+        }));
+        await waitForAsyncHandlers();
+
+        assert.equal(events.length, 2);
+        assert.equal(events[0].text, "[🃏 卡片消息]");
+        assert.equal(events[1].text, "[unknown_future_segment]");
+
+        nc.dispose();
+    });
 });
