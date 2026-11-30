@@ -479,6 +479,8 @@ function buildRecentMessageContext(
                     text: message.text,
                     timestamp: message.timestamp,
                     replyToMessageId: message.replyToMessageId,
+                    threadId: message.threadId,
+                    rootId: message.rootId,
                     mediaType: message.mediaType,
                     mediaInfo: message.mediaInfo,
                 }))),

@@ -7,7 +7,7 @@ import type {
 } from "../../subagent/types.js";
 import type { AssociatedMemory, GroupModel } from "../../memory-v2/types.js";
 import { deriveChatType, formatTopicList, type FormattableTopic } from "../prompt-renderer-utils.js";
-import { formatMessageLine, type RawMessage, type StickerDescriptionLookup } from "../../core/message-enricher.js";
+import { formatMessageLine, formatMessageThreadTags, type RawMessage, type StickerDescriptionLookup } from "../../core/message-enricher.js";
 import { getRawId } from "../../core/chat-id.js";
 import type { VisionConfig } from "../../core/config.js";
 import { formatTsForPrompt, getWeekdayLabel } from "../../core/timezone.js";
@@ -267,6 +267,8 @@ function toRawMessage(message: AttentionRecentMessage, messagesById?: Map<string
             ? (replyTarget?.displayName?.trim() || replyTarget?.userId || `msg#${replyToMsgId}`)
             : undefined),
         replyToMsgId,
+        threadId: message.threadId,
+        rootId: message.rootId,
         replyToText: message.replyToText,
         mediaType: message.mediaType,
         mediaInfo: message.mediaInfo,
@@ -337,6 +339,8 @@ function getMessageSignature(message: AttentionRecentMessage, data: MetaMessages
         message.text,
         message.timestamp,
         message.replyToMessageId ?? message.replyToMsgId ?? "",
+        message.threadId ?? "",
+        message.rootId ?? "",
         message.replyTo ?? "",
         message.replyToText ?? "",
         message.mediaType ?? "",
@@ -480,6 +484,13 @@ export const metaTodosProvider: SectionProvider<MetaTodosData> = {
     },
 };
 
+function formatSentMessages(messages: NonNullable<SubagentCallback["sentMessages"]>): string {
+    return messages.map(message => {
+        const tags = formatMessageThreadTags(message);
+        return `[messageId=${message.messageId ?? "unknown"}]${tags ? ` ${tags}` : ""} "${message.text}"`;
+    }).join(" / ");
+}
+
 export const metaCallbacksProvider: SectionProvider<MetaCallbacksData> = {
     schema: {
         name: "meta.callbacks",
@@ -505,13 +516,13 @@ export const metaCallbacksProvider: SectionProvider<MetaCallbacksData> = {
                 cb.sentMessages !== undefined ? `  sentMessageCount=${cb.sentMessages.length}` : "",
                 cb.contentDirection ? `  contentDirection=${cb.contentDirection}` : "",
                 cb.sentMessages?.length
-                    ? `  sentMessages=${cb.sentMessages.map((msg) => `[messageId=${msg.messageId ?? "unknown"}] "${msg.text}"`).join(" / ")}`
+                    ? `  sentMessages=${formatSentMessages(cb.sentMessages)}`
                     : "",
                 cb.postTaskMessages?.length
                     ? [
                         `  postTaskWindow=${cb.postTaskWindow?.durationMs ?? ""}ms, messages=${cb.postTaskMessages.length}, direct=${cb.postTaskWindow?.directMessageCount ?? 0}`,
                         ...cb.postTaskMessages.map((msg) =>
-                            `    - [${formatTsForPrompt(msg.timestamp)}] ${msg.sender}${msg.isDirectAttention ? ` (${msg.directReason ?? "direct"})` : ""}: ${msg.text}${msg.replyToMessageId ? ` (replyTo=${msg.replyToMessageId})` : ""}`
+                            `    - ${formatMessageLine({ id: msg.messageId, sender: msg.sender, text: msg.text, timestamp: msg.timestamp, threadId: msg.threadId, rootId: msg.rootId, replyTo: msg.replyToMessageId ? `msg#${msg.replyToMessageId}` : undefined, replyToMsgId: msg.replyToMessageId })}${msg.isDirectAttention ? ` [direct=${msg.directReason ?? "unknown"}]` : ""}`
                         ),
                     ].join("\n")
                     : "",
@@ -521,7 +532,7 @@ export const metaCallbacksProvider: SectionProvider<MetaCallbacksData> = {
                         ...cb.postTaskFollowUpCallbacks.map((follow) => [
                             `    - taskId=${follow.taskId}, status=${follow.status}, durationMs=${follow.durationMs}`,
                             follow.sentMessages?.length
-                                ? `      sentMessages=${follow.sentMessages.map((msg) => `"${msg.text}"`).join(" / ")}`
+                                ? `      sentMessages=${formatSentMessages(follow.sentMessages)}`
                                 : "",
                             follow.error ? `      error=${follow.error}` : "",
                             follow.summary ? `      thinkingTranscript=${follow.summary}` : "",

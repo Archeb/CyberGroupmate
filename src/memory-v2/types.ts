@@ -447,6 +447,8 @@ export interface TopicSearchResult {
 }
 
 export interface MessageSearchResult {
+    threadId?: string;
+    rootId?: string;
     messageId: string;
     chatId: string;
     userId: string;
@@ -640,6 +642,8 @@ export interface ReflectionResult {
 
 /** message_log 表的写入条目 */
 export interface MessageLogEntry {
+    threadId?: string;
+    rootId?: string;
     /** Actual platform mentions; undefined for unavailable or legacy metadata. */
     mentions?: MessageMention[];
     /** Telegram 消息 ID */
@@ -665,6 +669,8 @@ export interface MessageLogEntry {
 }
 
 export interface RecentMessageEntry {
+    threadId?: string;
+    rootId?: string;
     mentions?: MessageMention[];
     messageId: string;
     chatId: string;

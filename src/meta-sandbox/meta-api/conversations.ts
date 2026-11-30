@@ -84,6 +84,8 @@ export interface ConversationsInboxOptions {
 }
 
 export interface ConversationInboxMessage {
+    threadId?: string;
+    rootId?: string;
     mentions?: MessageSearchResult["mentions"];
     replyToMessageId?: string;
     messageId: string;
@@ -324,6 +326,8 @@ function recentMessageToInboxMessage(memory: ConversationsReader, message: Recen
         content: formatConversationMessageContent(memory, message),
         mentions: message.mentions,
         replyToMessageId: message.replyToMessageId,
+        threadId: message.threadId,
+        rootId: message.rootId,
         timestamp: message.timestamp,
     };
 }
@@ -551,6 +555,8 @@ function queryMessages(
                 content: row.text,
                 mentions: row.mentions,
                 replyToMessageId: row.replyToMessageId,
+                threadId: row.threadId,
+                rootId: row.rootId,
                 timestamp: row.timestamp,
                 mediaType: row.mediaType,
                 mediaInfo: row.mediaInfo,

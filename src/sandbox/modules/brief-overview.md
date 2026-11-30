@@ -32,6 +32,8 @@ modules/emergency.d.ts — 紧急拉黑模块类型定义 遇到你无法处理�
 ## feishu
 
 
+- `getThreadMessages`: 首页接受话题 ID（omt_）或消息 ID（om_）。续页请使用返回的 threadId、pageToken 和 sortType。 首页的 rootMessage 为根消息，已撤回时为 null，无法确定根消息时省略。续页不返回根消息。
+- `createTopic`: 在话题群或话题形式群中创建一个新的文本话题。普通群会拒绝，不会退化为主频道消息。
 - `sendText`: sendText(chatId, text, options?)
 - `sendMessage`: 发送飞书原生 text/post/interactive/share_chat/share_user 消息。
 - `sendMedia`: sendMedia(chatId, media, options?)
@@ -45,7 +47,7 @@ modules/emergency.d.ts — 紧急拉黑模块类型定义 遇到你无法处理�
 - `getMessage`: getMessage(chatId, messageId)
 - `getHistory`: 获取当前会话历史消息，支持飞书 page token 分页。
 - `searchMessages`: 搜索消息。需要应用开通 `search:message` 权限，否则飞书返回 99991672 并附申请链接。 未指定 filter.chat_ids 时按应用可见范围搜索。
-- `getChat`: getChat(chatId)
+- `getChat`: 获取群资料及通用 threading 拓扑；话题群和话题形式群的 policy 为 topic_only。
 - `getChatMembers`: 群成员列表。飞书该接口不返回机器人成员。
 - `getChatMenu`: 读取群菜单。飞书仅支持 chat_mode=group 的群。
 - `getChatAnnouncement`: 读取群公告，自动兼容两种形态： - 旧版 doc：返回 content（旧版云文档格式） - 新版 docx：im.v1 会报 232097，自动回退到 docx 接口并返回 text + blocks

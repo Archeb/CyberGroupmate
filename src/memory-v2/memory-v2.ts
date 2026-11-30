@@ -487,6 +487,8 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
                 display_name TEXT NOT NULL DEFAULT '',
                 text TEXT NOT NULL DEFAULT '',
                 reply_to_message_id TEXT,
+                thread_id TEXT,
+                root_id TEXT,
                 timestamp TEXT NOT NULL,
                 media_type TEXT,
                 media_info TEXT,
@@ -561,6 +563,11 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         // ── 媒体相关表 ──
 
         // message_log 新增 media 列（兼容旧数据库）
+        const messageColumns = this.db.prepare("PRAGMA table_info(message_log)").all() as Array<{ name: string }>;
+        for (const column of ["thread_id", "root_id"]) {
+            if (!messageColumns.some(existing => existing.name === column)) this.db.exec(`ALTER TABLE message_log ADD COLUMN ${column} TEXT`);
+        }
+        this.db.exec("CREATE INDEX IF NOT EXISTS idx_msglog_thread ON message_log(chat_id, thread_id)");
         try { this.db.exec(`ALTER TABLE message_log ADD COLUMN media_type TEXT`); } catch { /* 列已存在 */ }
         try { this.db.exec(`ALTER TABLE message_log ADD COLUMN media_info TEXT`); } catch { /* 列已存在 */ }
         try { this.db.exec(`ALTER TABLE message_log ADD COLUMN access_control_blocked INTEGER NOT NULL DEFAULT 0`); } catch { /* 列已存在 */ }
@@ -999,8 +1006,8 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         const insert = this.db.prepare(`
             INSERT OR IGNORE INTO message_log
                 (message_id, chat_id, user_id, display_name, text, reply_to_message_id, timestamp, media_type, media_info, mentions,
-                 access_control_blocked, access_control_released)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                 access_control_blocked, access_control_released, thread_id, root_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
         `);
 
         const batch = this.db.transaction((msgs: MessageLogEntry[]) => {
@@ -1011,12 +1018,29 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
                     m.mediaType ?? null, m.mediaInfo ?? null,
                     m.mentions === undefined ? null : JSON.stringify(m.mentions),
                     m.accessControlBlocked ? 1 : 0,
+                    m.threadId ?? null, m.rootId ?? null,
                 );
             }
         });
 
         batch(messages);
         log.debug("storeMessageBatch", { count: messages.length });
+    }
+
+    getThreadRoot(chatId: string, threadId: string): string | undefined {
+        const row = this.db.prepare(`
+            SELECT MAX(root_id) AS root_id
+            FROM message_log
+            WHERE chat_id = ? AND thread_id = ?
+        `).get(chatId, threadId) as { root_id: string | null };
+        return row.root_id ?? undefined;
+    }
+
+    private messageThreadFields(row: Record<string, unknown>): Pick<RecentMessageEntry, "threadId" | "rootId"> {
+        return {
+            threadId: (row.thread_id as string) ?? undefined,
+            rootId: (row.root_id as string) ?? undefined,
+        };
     }
 
     /** 写入核心事实到 core_facts 表 */
@@ -2531,7 +2555,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             return [];
         }
         const rows = this.db.prepare(
-            `SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, timestamp, media_type, media_info, mentions,
+            `SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, thread_id, root_id, timestamp, media_type, media_info, mentions,
                     access_control_blocked
              FROM message_log
              WHERE chat_id = ?
@@ -2546,6 +2570,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             displayName: (row.display_name as string) ?? "",
             text: (row.text as string) ?? "",
             replyToMessageId: (row.reply_to_message_id as string) ?? undefined,
+            ...this.messageThreadFields(row),
             timestamp: row.timestamp as string,
             mediaType: (row.media_type as string) ?? undefined,
             mediaInfo: (row.media_info as string) ?? undefined,
@@ -2557,7 +2582,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
     getPendingAccessControlMessages(chatId: string, limit: number = 50): RecentMessageEntry[] {
         const boundedLimit = Math.max(1, Math.floor(limit));
         const rows = this.db.prepare(
-            `SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, timestamp, media_type, media_info, mentions,
+            `SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, thread_id, root_id, timestamp, media_type, media_info, mentions,
                     access_control_blocked
              FROM message_log
              WHERE chat_id = ? AND access_control_blocked = 1 AND access_control_released = 0
@@ -2577,6 +2602,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             mediaInfo: (row.media_info as string) ?? undefined,
             mentions: readMessageMentions(row.mentions),
             accessControlBlocked: true,
+            ...this.messageThreadFields(row),
         }));
     }
 
@@ -2810,7 +2836,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
 
         params.push(limit);
         const rows = this.db.prepare(`
-            SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, timestamp, mentions
+            SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, thread_id, root_id, timestamp, mentions
             FROM message_log
             WHERE ${conditions.join(" AND ")}
             ORDER BY timestamp DESC
@@ -2823,6 +2849,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             userId: row.user_id as string,
             displayName: (row.display_name as string) ?? "",
             content: (row.text as string) ?? "",
+            ...this.messageThreadFields(row),
             mentions: readMessageMentions(row.mentions),
             replyToMessageId: (row.reply_to_message_id as string) ?? undefined,
             timestamp: row.timestamp as string,
@@ -2878,7 +2905,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         params.push(limit);
         const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
         const rows = this.db.prepare(`
-            SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, timestamp, media_type, media_info, mentions
+            SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, thread_id, root_id, timestamp, media_type, media_info, mentions
             FROM message_log
             ${where}
             ORDER BY timestamp DESC
@@ -2891,6 +2918,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             userId: row.user_id as string,
             displayName: (row.display_name as string) ?? "",
             content: (row.text as string) ?? "",
+            ...this.messageThreadFields(row),
             mentions: readMessageMentions(row.mentions),
             replyToMessageId: (row.reply_to_message_id as string) ?? undefined,
             timestamp: row.timestamp as string,
@@ -2980,7 +3008,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
 
     getMessageById(chatId: string, messageId: string): RecentMessageEntry | null {
         const row = this.db.prepare(
-            `SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, timestamp, media_type, media_info, mentions
+            `SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, thread_id, root_id, timestamp, media_type, media_info, mentions
              FROM message_log
              WHERE chat_id = ? AND message_id = ?
              LIMIT 1`
@@ -2995,6 +3023,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             displayName: (row.display_name as string) ?? "",
             text: (row.text as string) ?? "",
             replyToMessageId: (row.reply_to_message_id as string) ?? undefined,
+            ...this.messageThreadFields(row),
             timestamp: row.timestamp as string,
             mediaType: (row.media_type as string) ?? undefined,
             mediaInfo: (row.media_info as string) ?? undefined,
@@ -3022,7 +3051,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
                 try {
                     // 查询该发件人在 parent 消息之前的 N 条发言
                     const beforeCtx = this.db.prepare(`
-                        SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, timestamp, media_type, media_info, mentions
+                        SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, thread_id, root_id, timestamp, media_type, media_info, mentions
                         FROM message_log 
                         WHERE chat_id = ? AND user_id = ? AND timestamp <= ?
                         ORDER BY timestamp DESC
@@ -3031,7 +3060,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
 
                     // 查询该发件人在 parent 消息之后的 N 条发言
                     const afterCtx = this.db.prepare(`
-                        SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, timestamp, media_type, media_info, mentions
+                        SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, thread_id, root_id, timestamp, media_type, media_info, mentions
                         FROM message_log 
                         WHERE chat_id = ? AND user_id = ? AND timestamp > ?
                         ORDER BY timestamp ASC
@@ -3048,6 +3077,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
                                 displayName: (row.display_name as string) ?? "",
                                 text: (row.text as string) ?? "",
                                 replyToMessageId: (row.reply_to_message_id as string) ?? undefined,
+                                ...this.messageThreadFields(row),
                                 timestamp: row.timestamp as string,
                                 mediaType: (row.media_type as string) ?? undefined,
                                 mediaInfo: (row.media_info as string) ?? undefined,
@@ -3080,13 +3110,14 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             const chunk = messageIds.slice(i, i + CHUNK);
             const placeholders = chunk.map(() => "?").join(", ");
             const rows = this.db.prepare(
-                `SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, timestamp, media_type, media_info, mentions
+                `SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, thread_id, root_id, timestamp, media_type, media_info, mentions
                  FROM message_log
                  WHERE chat_id = ? AND message_id IN (${placeholders})`
             ).all(chatId, ...chunk) as Record<string, unknown>[];
 
             for (const row of rows) {
                 const entry: RecentMessageEntry = {
+                    ...this.messageThreadFields(row),
                     messageId: row.message_id as string,
                     chatId: row.chat_id as string,
                     userId: row.user_id as string,
@@ -3130,7 +3161,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         const from = start.timestamp <= end.timestamp ? start.timestamp : end.timestamp;
         const to = start.timestamp <= end.timestamp ? end.timestamp : start.timestamp;
         const rows = this.db.prepare(
-            `SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, timestamp, media_type, media_info, mentions
+            `SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, thread_id, root_id, timestamp, media_type, media_info, mentions
              FROM message_log
              WHERE chat_id = ?
                AND timestamp >= ?
@@ -3139,6 +3170,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         ).all(chatId, from, to) as Record<string, unknown>[];
 
         const result = rows.map((row): RecentMessageEntry => ({
+            ...this.messageThreadFields(row),
             messageId: row.message_id as string,
             chatId: row.chat_id as string,
             userId: row.user_id as string,

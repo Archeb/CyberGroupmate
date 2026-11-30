@@ -157,6 +157,8 @@ export class GroupSubagent extends EventEmitter {
                 // 用消息原始时间而非入库时间，backfill 的历史消息才能保持正确时序
                 timestamp: Date.parse(resolveEventTimestamp(event)),
                 replyToMessageId: event.replyToMessageId ? String(event.replyToMessageId) : undefined,
+                threadId: event.threadId ? String(event.threadId) : undefined,
+                rootId: event.rootId ? String(event.rootId) : undefined,
                 mediaType: (event as any).mediaInfo?.type ?? undefined,
                 mediaInfo: (event as any).mediaInfo ? JSON.stringify((event as any).mediaInfo) : undefined,
             };

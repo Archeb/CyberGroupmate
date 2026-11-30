@@ -26,7 +26,9 @@ describe("recording pipeline message enrichment", () => {
                 chatId: "telegram:-100",
                 senderId: "u1",
                 senderName: "莫思奇多",
-                text: "[📷 图片]",
+                text: "照片说明",
+                threadId: "4120",
+                rootId: "4120",
                 timestamp: now,
                 mediaType: "photo",
                 mediaInfo: JSON.stringify({
@@ -55,10 +57,10 @@ describe("recording pipeline message enrichment", () => {
 
         const context = await (pipeline as any).buildRecordingMessageContext(messages, "telegram:-100");
 
-        assert.match(context.formattedText, /\[msgId:4120\] 莫思奇多 \[userId:telegram:u1\]: \[📷 图片\]/);
+        assert.match(context.formattedText, /\[msgId:4120\] 莫思奇多 \[userId:telegram:u1\] \[thread 4120\] \[root 4120\]: 照片说明 \[📷 图片\]/);
         assert.match(
             context.formattedText,
-            /\[msgId:4123\] Soha Jin \[userId:telegram:u2\] \(↩ reply to 莫思奇多 \[userId:telegram:u1\] #4120: "\[📷 图片\]"\): \[🎭 贴纸 🤨: 怀疑地皱眉打量，表示不太相信\]/,
+            /\[msgId:4123\] Soha Jin \[userId:telegram:u2\] \(↩ reply to 莫思奇多 \[userId:telegram:u1\] #4120: "照片说明 \[📷 图片\]"\): \[🎭 贴纸 🤨: 怀疑地皱眉打量，表示不太相信\]/,
         );
         assert.equal(
             context.formattedMessagesById.get("4123")?.includes("sticker-known"),

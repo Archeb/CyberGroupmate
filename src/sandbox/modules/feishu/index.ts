@@ -2,11 +2,11 @@ import { randomUUID } from "node:crypto";
 import { mkdir, realpath, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import type { CapabilityRegistryEnv } from "../../capability-registry.js";
-import type { FeishuBotInfo, FeishuChatAnnouncement, FeishuChatMembersResult, FeishuChatMenu, FeishuClient, FeishuMedia, FeishuMessageAck, FeishuSearchResult, FeishuSendOptions, FeishuTextOptions } from "./feishu.js";
+import type { FeishuBotInfo, FeishuChatAnnouncement, FeishuChatInfo, FeishuChatMembersResult, FeishuChatMenu, FeishuClient, FeishuCreateTopicOptions, FeishuMedia, FeishuMessageAck, FeishuSearchResult, FeishuSendOptions, FeishuTextOptions } from "./feishu.js";
 import { DEFAULT_BANNED_WORDS, findBannedWords, buildBannedWordWarning } from "../../../core/banned-words.js";
 
 const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024;
-type SendMethod = "sendText" | "sendMessage" | "sendMedia" | "sendSticker" | "sendTemplateCard" | "sendCard";
+type SendMethod = "createTopic" | "sendText" | "sendMessage" | "sendMedia" | "sendSticker" | "sendTemplateCard" | "sendCard";
 type SendPayload = string | FeishuMedia | { type: string; content: Record<string, unknown> }
     | { templateId: string; variables: Record<string, unknown> } | { card: Record<string, unknown> };
 type HostCall = { method: string; args: unknown[] };
@@ -104,14 +104,25 @@ export function createFeishuClientProxy(
         payload: SendPayload,
         options?: FeishuTextOptions,
     ): Promise<FeishuMessageAck | null> {
+        if (typeof payload !== "string") payload = JSON.parse(JSON.stringify(payload)) as SendPayload;
+        options = options ? { ...options } : undefined;
+        if (options?.mentions) options.mentions = options.mentions.map(mention => ({ ...mention }));
         chatId = canonicalChatId(chatId);
         const text = payloadText(method, payload);
         if (blockBannedText(chatId, text)) return null;
 
+        const replyMode = options?.replyInThread ?? "auto";
+        if (replyMode === "auto" && options?.replyToMessageId) {
+            const replyInThread = await env.callHost("feishu.resolveReplyRoute", [chatId, options.replyToMessageId, `feishu.${method}`]);
+            if (typeof replyInThread !== "boolean") {
+                throw new Error("Feishu automatic reply requires a resolved reply route");
+            }
+            options = { ...options, replyInThread };
+        }
         const key = JSON.stringify([
             method,
             options?.replyToMessageId ?? null,
-            options?.replyInThread ?? false,
+            replyMode === "auto" ? ["auto", options?.replyInThread ?? null] : replyMode,
             dedupPayload(payload),
             options?.mentions?.map(mention => [mention.userId, mention.displayName ?? null]) ?? [],
         ]);
@@ -138,6 +149,9 @@ export function createFeishuClientProxy(
             const call = sendHostCall(method, chatId, payload, requestOptions);
             const result = await env.callHost(call.method, call.args);
             const ack = requireAck(result, method, chatId);
+            if (method === "createTopic" && (typeof ack.threadId !== "string" || !/^omt_[A-Za-z0-9_-]+$/.test(ack.threadId))) {
+                throw new Error("Feishu createTopic did not return a threadId");
+            }
             const raw = result as Record<string, unknown>;
             if (deduplicateSentMessages) {
                 const history = sentHistory.get(chatId) ?? new Set<string>();
@@ -198,6 +212,7 @@ export function createFeishuClientProxy(
     }
 
     return {
+        createTopic: async (chatId, text, options: FeishuCreateTopicOptions | undefined) => send("createTopic", chatId, text, options),
         sendText: async (chatId, text, options) => send("sendText", chatId, text, options),
         sendMessage: async (chatId, type, content, options) => send("sendMessage", chatId, { type, content }, options),
         sendMedia: async (chatId, media, options) => send("sendMedia", chatId, {
@@ -212,9 +227,10 @@ export function createFeishuClientProxy(
         patchCard: async (chatId, messageId, actions, options) => callMutation("feishu.patchCard", chatId, JSON.stringify(actions), [messageId, actions, options]),
         streamCardText: async (chatId, messageId, elementId, content, options) => callMutation("feishu.streamCardText", chatId, content, [messageId, elementId, content, options]),
         getMessage: async (chatId, messageId) => env.callHost("feishu.getMessage", [canonicalChatId(chatId), messageId]),
+        getThreadMessages: async (chatId, threadId, options) => env.callHost("feishu.getThreadMessages", [canonicalChatId(chatId), threadId, options]) as ReturnType<FeishuClient["getThreadMessages"]>,
         getHistory: async (chatId, options) => env.callHost("feishu.getHistory", [canonicalChatId(chatId), options]) as Promise<{ items: unknown[]; hasMore: boolean; pageToken?: string }>,
         searchMessages: async (query, options) => env.callHost("feishu.searchMessages", [query, options]) as Promise<FeishuSearchResult>,
-        getChat: async chatId => env.callHost("feishu.getChat", [canonicalChatId(chatId)]),
+        getChat: async chatId => env.callHost("feishu.getChat", [canonicalChatId(chatId)]) as Promise<FeishuChatInfo>,
         getChatMembers: async (chatId, options) => env.callHost("feishu.getChatMembers", [canonicalChatId(chatId), options]) as Promise<FeishuChatMembersResult>,
         getChatMenu: async chatId => env.callHost("feishu.getChatMenu", [canonicalChatId(chatId)]) as Promise<FeishuChatMenu>,
         getChatAnnouncement: async chatId => env.callHost("feishu.getChatAnnouncement", [canonicalChatId(chatId)]) as Promise<FeishuChatAnnouncement>,

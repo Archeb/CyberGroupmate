@@ -82,6 +82,8 @@ export interface TopicDigest {
 }
 
 export interface AttentionRecentMessage {
+    threadId?: string;
+    rootId?: string;
     mentions?: MessageMention[];
     replyToUserId?: string;
     messageId: string;
@@ -244,6 +246,8 @@ export interface SubagentCallback {
     replyContent?: string;
     /** 发送的消息列表 */
     sentMessages?: Array<{
+        threadId?: string;
+        rootId?: string;
         messageId?: string;
         text: string;
         timestamp: string;
@@ -279,6 +283,8 @@ export interface SubagentCallback {
 
 /** Post-task 发酵窗口内记录的群聊消息 */
 export interface PostTaskReactionMessage {
+    threadId?: string;
+    rootId?: string;
     messageId: string;
     userId?: string;
     mentions?: MessageMention[];
@@ -328,11 +334,7 @@ export interface DispatchedSubagentTaskRecord {
     turns?: number;
     executedCodeBlocks?: number;
     summary?: string;
-    sentMessages?: Array<{
-        messageId?: string;
-        text: string;
-        timestamp: string;
-    }>;
+    sentMessages?: SubagentCallback["sentMessages"];
     error?: string;
     durationMs?: number;
 }

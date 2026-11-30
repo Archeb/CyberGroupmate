@@ -14,6 +14,39 @@ import type { CodeActReplyTask } from "../src/subagent/types.js";
 
 const done = "[SESSION_DIGEST]No action required.[/SESSION_DIGEST]\n<end_task>";
 
+it("callback formatting preserves per-message attention reasons alongside thread markers", () => {
+    const engine = new ContextEngine("callback-attention");
+    engine.register(metaCallbacksProvider);
+    const prompt = engine.render({ callbacks: [{
+        chatId: "telegram:-1", taskId: "task", status: "COMPLETED",
+        postTaskMessages: [
+            { messageId: "1", sender: "Alice", text: "ordinary", timestamp: "2026-01-01T00:00:00Z", threadId: "42", isDirectAttention: false },
+            { messageId: "2", sender: "Bob", text: "reply", timestamp: "2026-01-01T00:00:00Z", threadId: "43", isDirectAttention: true, directReason: "reply-to-agent" },
+        ],
+    }] }).ephemeralContent;
+    const ordinary = prompt.split("\n").find(line => line.includes("ordinary"))!;
+    const direct = prompt.split("\n").find(line => line.includes('"reply"') || line.includes("Bob"))!;
+    assert.match(ordinary, /\[thread 42\]/);
+    assert.doesNotMatch(ordinary, /direct=/);
+    assert.match(direct, /\[thread 43\].*direct=reply-to-agent/);
+});
+
+it("renders the actual destination of a follow-up sent to a different topic", () => {
+    const engine = new ContextEngine("callback-topics");
+    engine.register(metaCallbacksProvider);
+    const timestamp = "2026-01-01T00:00:00Z";
+    const prompt = engine.render({ callbacks: [{
+        chatId: "telegram:-1", taskId: "main", status: "COMPLETED",
+        sentMessages: [{ messageId: "51", threadId: "42", rootId: "42", text: "main", timestamp }],
+        postTaskFollowUpCallbacks: [{
+            taskId: "follow-up", status: "COMPLETED", summary: "", durationMs: 10, createdAt: timestamp,
+            sentMessages: [{ messageId: "52", threadId: "43", rootId: "43", text: "follow-up", timestamp }],
+        }],
+    }] }).ephemeralContent;
+    assert.match(prompt, /sentMessages=\[messageId=51\] \[thread 42\] \[root 42\] "main"/);
+    assert.match(prompt, /sentMessages=\[messageId=52\] \[thread 43\] \[root 43\] "follow-up"/);
+});
+
 function setup(t: TestContext, answers: string[], maxTurns = 15) {
     const dir = mkdtempSync(join(tmpdir(), "codeact-outcome-"));
     const path = join(dir, "config.yaml");

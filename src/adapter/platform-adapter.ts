@@ -72,6 +72,21 @@ export interface BackfillResult {
     notes?: string[];
 }
 
+export type ThreadingTopology =
+    | { kind: "none" }
+    | {
+        kind: "embedded";
+        policy: "optional" | "topic_only";
+        unscopedSend: "main_feed" | "default_thread" | "create_thread";
+        defaultThreadId?: string;
+    }
+    | {
+        kind: "child_chat";
+        policy: "optional" | "topic_only";
+        unscopedSend: "main_feed" | "create_thread" | "unsupported";
+        parentChatId?: string;
+    };
+
 export interface PlatformAdapter {
     readonly platform: string;
     start(): Promise<void>;

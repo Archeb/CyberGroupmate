@@ -486,6 +486,7 @@ async function main(): Promise<void> {
     if (appConfig.feishu) {
         adapters.push(new FeishuAdapter(appConfig.feishu, nc, resolve(DATA_DIR), {
             hasMessage: (chatId, messageId) => memory.getMessageById(chatId, messageId) !== null,
+            getThreadRoot: (chatId, threadId) => memory.getThreadRoot(chatId, threadId),
         }));
     }
 
@@ -616,6 +617,8 @@ async function main(): Promise<void> {
             text: String(message.text ?? ""),
             timestamp: String(message.timestamp ?? ""),
             replyToMessageId: message.replyToMessageId ? String(message.replyToMessageId) : undefined,
+            threadId: message.threadId,
+            rootId: message.rootId,
             mediaType: message.mediaType ?? undefined,
             mediaInfo: message.mediaInfo ?? undefined,
         })),
@@ -696,6 +699,8 @@ async function main(): Promise<void> {
                     text,
                     mentions: readMessageMentions(event.mentions),
                     replyToMessageId: event.replyToMessageId ? String(event.replyToMessageId) : undefined,
+                    threadId: event.threadId ? String(event.threadId) : undefined,
+                    rootId: event.rootId ? String(event.rootId) : undefined,
                     timestamp,
                     mediaType: mediaFields.mediaType,
                     mediaInfo: mediaFields.mediaInfo,
@@ -729,6 +734,8 @@ async function main(): Promise<void> {
                     text,
                     timestamp: Date.now(),
                     replyToMessageId: event.replyToMessageId ? String(event.replyToMessageId) : undefined,
+                    threadId: event.threadId ? String(event.threadId) : undefined,
+                    rootId: event.rootId ? String(event.rootId) : undefined,
                     mediaType: mediaFields.mediaType,
                     mediaInfo: mediaFields.mediaInfo,
                 };
@@ -779,6 +786,8 @@ async function main(): Promise<void> {
                 text: String(event.text ?? event.message ?? ""),
                 mentions: readMessageMentions(event.mentions),
                 replyToMessageId: event.replyToMessageId ? String(event.replyToMessageId) : undefined,
+                threadId: event.threadId ? String(event.threadId) : undefined,
+                rootId: event.rootId ? String(event.rootId) : undefined,
                 // 必须用消息原始时间：backfill 补抓的历史消息若打上"现在"，
                 // message_log 的时序（以及基于它的 LLM 上下文）会整体错乱。
                 timestamp: resolveEventTimestamp(event),
@@ -942,6 +951,8 @@ async function main(): Promise<void> {
                 isDirectAttention,
                 directReason: directReason || undefined,
                 replyToMessageId: event.replyToMessageId != null ? String(event.replyToMessageId) : undefined,
+                threadId: event.threadId ? String(event.threadId) : undefined,
+                rootId: event.rootId ? String(event.rootId) : undefined,
                 mediaType: (event as any).mediaInfo?.type ?? undefined,
                 mediaInfo: (event as any).mediaInfo ? JSON.stringify((event as any).mediaInfo) : undefined,
             });

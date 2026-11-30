@@ -33,7 +33,8 @@ import { EventEmitter } from "node:events";
 import { extractApiCalls, getDocLookupMethods } from "./api-intent-extractor.js";
 import { sanitizePromptTimestamps } from "../core/timezone.js";
 import {
-    formatMessageLine,
+    formatMessageBody,
+    formatMessageThreadTags,
     normalizeMessageMediaFields,
     type StickerDescriptionLookup,
 } from "../core/message-enricher.js";
@@ -71,6 +72,8 @@ const log = createLogger("session");
 
 /** 收集 sandbox 执行期间发出的消息 */
 export interface SentMessageRecord {
+    threadId?: string;
+    rootId?: string;
     chatId: string;
     text: string;
     messageId?: string;
@@ -120,6 +123,8 @@ export class SentMessageCollector {
             chatId: String(event.chatId ?? ""),
             text,
             messageId: event.messageId != null ? String(event.messageId) : undefined,
+            threadId: event.threadId != null ? String(event.threadId) : undefined,
+            rootId: event.rootId != null ? String(event.rootId) : undefined,
             timestamp: String(event.timestamp ?? new Date().toISOString()),
             mediaType: mediaFields.mediaType,
             mediaInfo: mediaFields.mediaInfo,
@@ -171,9 +176,7 @@ function formatSentMessageText(
     record: SentMessageRecord,
     stickerDescriptionLookup?: StickerDescriptionLookup,
 ): string {
-    const line = formatMessageLine({
-        id: record.messageId,
-        sender: "已发送",
+    const content = formatMessageBody({
         text: record.text,
         timestamp: record.timestamp,
         mediaType: record.mediaType,
@@ -182,8 +185,9 @@ function formatSentMessageText(
         includeMediaTags: true,
         stickerDescriptionLookup,
     });
-    const content = line.replace(/^\[[^\]]*\]\s+\[msgId:[^\]]+\]\s+已发送:\s*/, "");
-    return content.length > 160 ? `${content.slice(0, 160)}...` : content;
+    const preview = content.length > 160 ? `${content.slice(0, 160)}...` : content;
+    const tags = formatMessageThreadTags(record);
+    return `${tags ? `${tags} ` : ""}${preview}`;
 }
 
 

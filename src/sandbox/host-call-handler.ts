@@ -177,7 +177,7 @@ function scopeFeishuSearchToBoundChat(args: unknown[], boundChatId: string): voi
 }
 
 function getFeishuReadTarget(method: string, args: unknown[]): string | undefined {
-    if (method === "feishu.getMessage" || method === "feishu.getHistory" || method === "feishu.getChat"
+    if (method === "feishu.getMessage" || method === "feishu.getHistory" || method === "feishu.getThreadMessages" || method === "feishu.getChat"
         || method === "feishu.getChatMembers" || method === "feishu.getChatMenu"
         || method === "feishu.getChatAnnouncement") {
         return normalizeFeishuReadChatId(args[0]);
@@ -599,7 +599,18 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
         let _policy: PolicyContext | undefined;
         const policy = (): PolicyContext => (_policy ??= buildPolicyContext(chatId, memory));
 
-        const adapter = adapters.find((item) => item.canHandle(method));
+        const replyRoute = method === "feishu.resolveReplyRoute";
+        const authorizationMethod = replyRoute ? String(args[2] ?? "") : method;
+        if (replyRoute) {
+            if (!/^feishu\.send(?:Text|Message|Media|Sticker|TemplateCard|Card)$/.test(authorizationMethod)) {
+                throw new Error("Feishu reply route requires a supported send method");
+            }
+            normalizeFeishuReadChatId(args[0]);
+        }
+        const adapter = adapters.find((item) => item.canHandle(authorizationMethod));
+        if (replyRoute && (!adapter || adapter.platform !== "feishu" || !adapter.getWriteMethods().includes(authorizationMethod))) {
+            throw new Error("Feishu reply route requires an available send method");
+        }
         if (adapter) {
             if (adapter.platform === "feishu") {
                 // 搜索按应用可见范围检索，不像其它读取接口自带 chat 归属，先收窄到绑定会话。
@@ -618,7 +629,7 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
                 }
             }
             // 提取一次写目标，R2 隔离与全局严格开关共用。
-            const writeTarget = getRestrictedWriteTarget(method, args, adapter);
+            const writeTarget = getRestrictedWriteTarget(authorizationMethod, args, adapter);
             const externalTarget = writeTarget != null && !isSelfTarget(writeTarget)
                 && chatId !== "__background__" && isValidCompositeChatId(chatId)
                 ? ensureCompositeId(getPlatform(chatId), String(writeTarget))
@@ -626,18 +637,27 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
 
             // R2 写隔离：私密会话内容不得外发（始终生效，独立于 restrictAdapterWritesToBoundChat 全局开关）。
             if (externalTarget) {
-                assertEgressAllowed("egress-write", method, externalTarget, policy());
+                assertEgressAllowed("egress-write", authorizationMethod, externalTarget, policy());
             }
             // 全局严格开关：限制写操作只能发往绑定 chat。
             if (isBoundChatWriteRestrictionEnabled()) {
                 if (chatId === "__background__") {
-                    enforceBackgroundWriteRestriction(method, args, adapter);
+                    enforceBackgroundWriteRestriction(authorizationMethod, args, adapter);
                 } else if (externalTarget && externalTarget !== chatId) {
                     throw new Error(
                         `[Sandbox 安全限制] ${method} 被拦截：当前 sandbox 绑定 chat=${chatId}，` +
                         `不允许向 chat=${externalTarget} 发送消息。`
                     );
                 }
+            }
+            if (replyRoute) {
+                // Only expose routing metadata after the corresponding send's authorization.
+                const parent = await adapter.handleCall("feishu.getMessage", [args[0], args[1]]);
+                if (!parent || typeof parent !== "object" || Array.isArray(parent)) {
+                    throw new Error("Feishu reply route requires parent message metadata");
+                }
+                const threadId = (parent as Record<string, unknown>).threadId;
+                return typeof threadId === "string" && threadId.length > 0;
             }
             await applyInterruptibleHumanizedDelay(adapter, method, args);
             return adapter.handleCall(method, args);
