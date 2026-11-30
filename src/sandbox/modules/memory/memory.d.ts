@@ -107,6 +107,8 @@ interface MemoryModule {
         before?: number;
         limit?: number;
     }): Promise<Array<{
+        threadId?: string;
+        rootId?: string;
         messageId: string;
         chatId: string;
         userId: string;
@@ -254,6 +256,8 @@ interface MemoryModule {
                 callbackPotential: number;
             }>;
             recentMessages: Array<{
+                threadId?: string;
+                rootId?: string;
                 messageId: string;
                 chatId: string;
                 userId: string;

@@ -28,6 +28,8 @@ export interface Message {
     text: string;
     /** 回复目标消息 ID（如果有） */
     replyToMessageId?: string;
+    threadId?: string;
+    rootId?: string;
     /** 消息时间戳（毫秒） */
     timestamp: number;
     /** 所属 scene / app */

@@ -26,6 +26,7 @@ import type { TopicRegistry } from "./topic-registry.js";
 import { getRawId, getGroupModelKey, getDunbarTierLabel, ensureCompositeId, getPlatform } from "../core/chat-id.js";
 import {
     enrichMessages,
+    formatMessageBody,
     formatMessageLine,
     normalizeMessageMediaFields,
     type RawMessage,
@@ -317,6 +318,8 @@ export class RecordingPipeline extends EventEmitter {
                         text: m.text,
                         mentions: m.mentions,
                         replyToMessageId: m.replyToMessageId,
+                        threadId: m.threadId,
+                        rootId: m.rootId,
                         timestamp: new Date(m.timestamp).toISOString(),
                         mediaType: m.mediaType,
                         mediaInfo: m.mediaInfo,
@@ -796,6 +799,8 @@ export class RecordingPipeline extends EventEmitter {
         const replyToMsgId = message.replyToMessageId;
         return {
             id: message.id,
+            threadId: message.threadId,
+            rootId: message.rootId,
             sender: message.senderName?.trim() || message.senderId || "unknown",
             userId: ensureCompositeId(getPlatform(message.chatId), message.senderId),
             mentions: message.mentions,
@@ -815,6 +820,8 @@ export class RecordingPipeline extends EventEmitter {
         const normalized = normalizeMessageMediaFields(entry.mediaInfo, entry.text);
         return {
             id: entry.messageId,
+            threadId: entry.threadId,
+            rootId: entry.rootId,
             sender: entry.displayName?.trim() || entry.userId || "unknown",
             userId: entry.userId,
             mentions: entry.mentions,
@@ -827,19 +834,10 @@ export class RecordingPipeline extends EventEmitter {
     }
 
     private formatReplyTargetText(raw: RawMessage): string | undefined {
-        const line = formatMessageLine({
-            ...raw,
-            sender: "reply_target",
-            replyTo: undefined,
-            replyToMsgId: undefined,
-            replyToText: undefined,
-        }, {
+        const content = formatMessageBody(raw, {
             includeMediaTags: true,
             stickerDescriptionLookup: this.getStickerDescriptionLookup(),
-        });
-        const marker = " reply_target: ";
-        const markerIndex = line.indexOf(marker);
-        const content = (markerIndex >= 0 ? line.slice(markerIndex + marker.length) : raw.text ?? "").trim();
+        }).trim();
         return content || undefined;
     }
 

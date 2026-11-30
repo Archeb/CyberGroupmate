@@ -38,7 +38,8 @@ import { getPlatform } from "../core/chat-id.js";
 import { releaseChatFromFilter, shouldDropInbound } from "../core/inbound-filter.js";
 import { resolveBackfillConfig } from "../adapter/backfill.js";
 import { extractAnimatedStickerFrames } from "../core/vision-processor.js";
-import type { MainAgentGlobalState, SchedulerEvent, SessionDigestEntry } from "../subagent/types.js";
+import type { RecentMessageEntry } from "../memory-v2/types.js";
+import type { AttentionRecentMessage, MainAgentGlobalState, SchedulerEvent, SessionDigestEntry } from "../subagent/types.js";
 import { createCronApi, createReminderApi } from "../meta-sandbox/meta-api/scheduler.js";
 import { createTodoApi } from "../meta-sandbox/meta-api/todo.js";
 
@@ -444,6 +445,21 @@ function requiredString(value: unknown, fieldName: string): string {
     return text;
 }
 
+export function toReleasedRecentMessage(message: RecentMessageEntry): AttentionRecentMessage {
+    return {
+        messageId: message.messageId,
+        userId: message.userId,
+        displayName: message.displayName,
+        text: message.text,
+        timestamp: message.timestamp,
+        replyToMessageId: message.replyToMessageId,
+        threadId: message.threadId,
+        rootId: message.rootId,
+        mediaType: message.mediaType,
+        mediaInfo: message.mediaInfo,
+    };
+}
+
 export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Router {
     const router = Router();
 
@@ -637,16 +653,7 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
                 const sub = deps.subagentManager.getOrCreate(chatId);
                 const queueEntry = sub.buildQueueEntry("DIRECT_ADDRESS");
                 queueEntry.newMessageCount = history.length;
-                queueEntry.recentMessages = history.map((message) => ({
-                    messageId: message.messageId,
-                    userId: message.userId,
-                    displayName: message.displayName,
-                    text: message.text,
-                    timestamp: message.timestamp,
-                    replyToMessageId: message.replyToMessageId,
-                    mediaType: message.mediaType,
-                    mediaInfo: message.mediaInfo,
-                }));
+                queueEntry.recentMessages = history.map(toReleasedRecentMessage);
                 queueEntry.directAddressMessageIds = history.map((message) => message.messageId);
                 queueEntry.directAddressUserIds = [...new Set(history.map((message) => message.userId).filter(Boolean))];
 

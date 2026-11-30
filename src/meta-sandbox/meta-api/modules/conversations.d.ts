@@ -23,6 +23,8 @@ interface ConversationsQueryFilters {
 }
 
 interface ConversationMessageResult {
+    threadId?: string;
+    rootId?: string;
     messageId: string;
     chatId: string;
     chatTitle: string;
@@ -100,6 +102,8 @@ interface ConversationsInboxOptions {
 }
 
 interface ConversationInboxMessage {
+    threadId?: string;
+    rootId?: string;
     messageId: string;
     chatId: string;
     userId: string;

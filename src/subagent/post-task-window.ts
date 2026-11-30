@@ -737,6 +737,8 @@ function toReactionMessage(
         isDirectAttention: options?.isDirectAttention,
         directReason: options?.directReason,
         replyToMessageId: event.replyToMessageId != null ? String(event.replyToMessageId) : undefined,
+        threadId: event.threadId != null ? String(event.threadId) : undefined,
+        rootId: event.rootId != null ? String(event.rootId) : undefined,
         mediaType: (event as { mediaInfo?: { type?: unknown } }).mediaInfo?.type != null
             ? String((event as { mediaInfo?: { type?: unknown } }).mediaInfo?.type)
             : undefined,
@@ -800,6 +802,8 @@ function formatReactionMessageLine(
         timestamp: message.timestamp,
         replyTo: message.replyToMessageId ? `msg#${message.replyToMessageId}` : undefined,
         replyToMsgId: message.replyToMessageId,
+        threadId: message.threadId,
+        rootId: message.rootId,
         mediaType: message.mediaType,
         mediaInfo: message.mediaInfo,
     }, { includeMediaTags: true, stickerDescriptionLookup });
@@ -931,6 +935,8 @@ async function enrichFollowUpJudgeMessages(
 ): Promise<string> {
     const rawMessages = messages.map((message): RawMessage => ({
         id: message.messageId,
+        threadId: message.threadId,
+        rootId: message.rootId,
         sender: message.sender,
         userId: message.userId,
         mentions: message.mentions,

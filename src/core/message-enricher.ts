@@ -28,6 +28,8 @@ const log = createLogger("message-enricher");
 
 /** 从 recentMessages 传入的原始消息 */
 export interface RawMessage {
+    threadId?: string;
+    rootId?: string;
     id?: string;
     sender?: string;
     userId?: string;
@@ -420,7 +422,7 @@ export function formatMessageLine(
     m: RawMessage,
     options?: { includeMediaTags?: boolean; stickerDescriptionLookup?: StickerDescriptionLookup },
 ): string {
-    const replyTag = buildReplyTag(m);
+    const replyTag = buildMessageContextTag(m);
     const textPart = formatMessageBody(m, options);
     return `[${formatTsForPrompt(m.timestamp)}] [msgId:${m.id ?? "?"}] ${formatMessageSender(m.sender, m.userId)}${formatMessageMentions(m.mentions, m.text)}${replyTag}: ${textPart}`;
 }
@@ -446,6 +448,18 @@ export function formatMessageBody(
     }
 
     return textPart;
+}
+
+export function formatMessageThreadTags(message: Pick<RawMessage, "threadId" | "rootId">): string {
+    return [
+        message.threadId ? `[thread ${message.threadId}]` : "",
+        message.rootId ? `[root ${message.rootId}]` : "",
+    ].filter(Boolean).join(" ");
+}
+
+function buildMessageContextTag(m: RawMessage): string {
+    const tags = formatMessageThreadTags(m);
+    return `${tags ? ` ${tags}` : ""}${buildReplyTag(m)}`;
 }
 
 /**
@@ -703,7 +717,7 @@ export function formatMessages(
             }
         }
 
-        const replyTag = buildReplyTag(m);
+        const replyTag = buildMessageContextTag(m);
         lines.push(`[${formatTsForPrompt(m.timestamp)}] [msgId:${m.id ?? "?"}] ${formatMessageSender(m.sender, m.userId)}${formatMessageMentions(m.mentions, m.text)}${replyTag}: ${textPart}`);
     }
 

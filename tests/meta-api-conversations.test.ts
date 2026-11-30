@@ -4,6 +4,37 @@ import { createConversationsApi } from "../src/meta-sandbox/meta-api/conversatio
 import { createTestMemory, cleanupTestMemory } from "./helpers/test-db.js";
 import type { MemoryStoreV2 } from "../src/memory-v2/index.js";
 
+it("preserves distinct thread, root and reply IDs in every conversation message projection", async () => {
+    const message = {
+        messageId: "om_child", chatId: "feishu:oc_chat", userId: "feishu:ou_user", displayName: "Fixture",
+        text: "thread fixture", timestamp: "2026-01-02T10:00:00Z",
+        threadId: "omt_thread", rootId: "om_root", replyToMessageId: "om_parent",
+    };
+    const reader: Parameters<typeof createConversationsApi>[0] = {
+        getRecentMessages: () => [message],
+        queryMessages: () => [{ ...message, content: message.text }],
+        getRecentTopics: () => [],
+        searchTopics: () => [],
+        getGroupModel: () => null,
+        listGroupModels: () => [],
+        searchByAlias: () => [],
+        getPersonIdentity: () => null,
+        getStickerDescription: () => null,
+    };
+    const api = createConversationsApi(reader, { getAllSubagents: () => [{ chatId: message.chatId }] });
+    const results = [
+        (await api.query({ chatIds: [message.chatId] })).messages[0],
+        (await api.query({ chatIds: [message.chatId], keyword: "fixture" })).messages[0],
+        (await api.messages(message.chatId)).messages[0],
+        (await api.inbox({ chatIds: [message.chatId] })).items[0].latestMessage,
+    ];
+    for (const result of results) {
+        assert.equal(result?.threadId, "omt_thread");
+        assert.equal(result?.rootId, "om_root");
+        assert.equal(result?.replyToMessageId, "om_parent");
+    }
+});
+
 describe("createConversationsApi", () => {
     let memory: MemoryStoreV2;
 
