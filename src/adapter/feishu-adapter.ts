@@ -6,8 +6,9 @@ import type { Readable } from "node:stream";
 import type { Client, HttpInstance, HttpRequestOptions, WSClient, defaultHttpInstance } from "@larksuiteoapi/node-sdk";
 import { FEISHU_APP_ID_PATTERN, type FeishuConfig } from "../core/config.js";
 import { formatFeishuEmoji, formatFeishuReaction } from "../core/feishu-emoji.js";
+import { createLogger } from "../core/logger.js";
 import type { NotificationCenter, NotificationInput } from "../event/notification-center.js";
-import type { AdapterConnectionStatus, BackfillOptions, BackfillResult, PlatformAdapter } from "./platform-adapter.js";
+import type { AdapterConnectionStatus, BackfillOptions, BackfillResult, PlatformAdapter, ThreadingTopology } from "./platform-adapter.js";
 import { isNewerThanWatermark, summarizeBackfillNotes } from "./backfill.js";
 import { ConnectionTracker } from "./connection-tracker.js";
 
@@ -18,6 +19,7 @@ const MAX_CONTENT_BYTES = 256 * 1024;
 const MAX_TEXT_BYTES = 20 * 1024;
 const TIMEOUT_MS = 30_000;
 const DEDUP_LIMIT = 10_000;
+const THREAD_CONTINUATION_LIMIT = 1_000;
 const CHAT_MEMBER_PAGE_SIZE = 100;
 const MAX_CHAT_MEMBER_PAGES = 50;
 const CHAT_MEMBER_CACHE_MS = 10 * 60_000;
@@ -25,6 +27,7 @@ const CHAT_MEMBER_PARTIAL_CACHE_MS = 60_000;
 const CHAT_MEMBER_LOOKUP_TIMEOUT_MS = 5_000;
 const USER_NAME_CACHE_MS = 10 * 60_000;
 const USER_NAME_NEGATIVE_CACHE_MS = 60_000;
+const log = createLogger("feishu-adapter");
 const silentLogger = { error() {}, warn() {}, info() {}, debug() {}, trace() {} };
 type RecordValue = Record<string, unknown>;
 type MessageApi = Client["im"]["v1"]["message"];
@@ -89,6 +92,8 @@ export interface FeishuAdapterDependencies {
     createClient?: () => FeishuApi | Promise<FeishuApi>;
     createConnection?: (callbacks: FeishuConnectionCallbacks, receive: (event: unknown) => Promise<void>, handlers: FeishuEventHandlers) => FeishuConnection | Promise<FeishuConnection>;
     hasMessage?: (chatId: string, messageId: string) => boolean | Promise<boolean>;
+    /** Only return a known root for this exact chat and thread. */
+    getThreadRoot?: (chatId: string, threadId: string) => string | undefined | Promise<string | undefined>;
     readinessTimeoutMs?: number;
     requestTimeoutMs?: number;
     dedupLimit?: number;
@@ -101,6 +106,11 @@ export interface FeishuSendOptions {
 }
 
 export interface FeishuTextOptions extends FeishuSendOptions {
+    mentions?: Array<{ userId: string; displayName?: string }>;
+}
+
+export interface FeishuCreateTopicOptions {
+    uuid?: string;
     mentions?: Array<{ userId: string; displayName?: string }>;
 }
 
@@ -117,6 +127,8 @@ type MediaInfo = { type: "photo" | "document" | "audio" | "video" | "sticker"; f
 type Mention = { userId: string; rawUserId: string; displayName: string; isSelf: boolean; isAll: boolean };
 type IdPrefix = "oc_" | "ou_" | "om_";
 type SyntheticMessage = {
+    threadId?: string;
+    rootId?: string;
     chatId: string;
     userId: string;
     displayName: string;
@@ -155,13 +167,13 @@ const CARD_MSG_CONTENT_TYPE = "user_card_content";
 const DEGRADED_CARD_PATTERN = /请升级至最新版本客户端|Please upgrade to the latest version of the client/i;
 const MEDIA_TYPES = new Set(["photo", "document", "audio", "video"]);
 const FEISHU_WRITE_METHODS = [
-    "feishu.sendText", "feishu.sendMessage", "feishu.sendMedia", "feishu.sendSticker",
+    "feishu.createTopic", "feishu.sendText", "feishu.sendMessage", "feishu.sendMedia", "feishu.sendSticker",
     "feishu.sendTemplateCard", "feishu.sendCard", "feishu.updateTemplateCard", "feishu.updateCard", "feishu.patchCard", "feishu.streamCardText",
     "feishu.leaveChat",
 ] as const;
 const FEISHU_METHODS = [
     ...FEISHU_WRITE_METHODS,
-    "feishu.getMessage", "feishu.getHistory", "feishu.searchMessages", "feishu.getChat", "feishu.getChatMembers",
+    "feishu.getMessage", "feishu.getHistory", "feishu.getThreadMessages", "feishu.searchMessages", "feishu.getChat", "feishu.getChatMembers",
     "feishu.getChatMenu", "feishu.getChatAnnouncement", "feishu.getBotInfo", "feishu.downloadMedia", "feishu.callApi",
 ] as const;
 const ID_PATTERNS: Record<IdPrefix, RegExp> = {
@@ -199,6 +211,22 @@ function headerValue(headers: unknown, name: string): string {
 
 function string(value: unknown): string {
     return typeof value === "string" ? value : "";
+}
+
+function feishuThreadId(value: unknown): string | undefined {
+    const id = string(value).replace(/^feishu:/, "");
+    return /^(?:omt|om)_[A-Za-z0-9_-]{1,200}$/.test(id) ? id : undefined;
+}
+
+function feishuRootId(message: RecordValue, messageId: string, threadId?: string): string | undefined {
+    return string(message.root_id) || (threadId && !string(message.parent_id) ? messageId : undefined);
+}
+
+function feishuThreadingTopology(chatMode: string, groupMessageType: string): ThreadingTopology {
+    if (chatMode === "topic" || groupMessageType === "thread") {
+        return { kind: "embedded", policy: "topic_only", unscopedSend: "create_thread" };
+    }
+    return { kind: "embedded", policy: "optional", unscopedSend: "main_feed" };
 }
 
 function rawId(value: unknown, prefix: IdPrefix): string {
@@ -486,6 +514,7 @@ export class FeishuAdapter implements PlatformAdapter {
     private readonly chatMemberNamesPending = new Map<string, Promise<Map<string, string>>>();
     private readonly chatMemberNamesGeneration = new Map<string, number>();
     private readonly cardSequences = new Map<string, number>();
+    private readonly threadContinuations = new Map<string, { threadId: string; sortType: "asc" | "desc" }>();
     private readonly requestTimeoutMs: number;
     private readonly readinessTimeoutMs: number;
     private readonly dedupLimit: number;
@@ -574,7 +603,14 @@ export class FeishuAdapter implements PlatformAdapter {
             ];
             const handlers: FeishuEventHandlers = {
                 "im.message.receive_v1": receive,
-                "card.action.trigger": async event => current() ? this.receiveCardAction(event, session) : {},
+                "card.action.trigger": async event => {
+                    // Let the SDK acknowledge the callback before starting optional lookups.
+                    setImmediate(() => {
+                        if (!current()) return;
+                        void this.receiveCardAction(event, session).catch(() => log.warn("飞书卡片操作事件处理失败"));
+                    });
+                    return {};
+                },
                 "im.message.reaction.created_v1": async event => { if (current()) await this.receiveReaction(event, "added", session); },
                 "im.message.reaction.deleted_v1": async event => { if (current()) await this.receiveReaction(event, "removed", session); },
             };
@@ -644,7 +680,11 @@ export class FeishuAdapter implements PlatformAdapter {
             checkBusiness(result);
             return result as T & RecordValue;
         } catch (error) {
-            throw new Error(this.describeApiError(error));
+            const failure = new Error(this.describeApiError(error));
+            const details = record(error);
+            const code = record(details.feishu).code ?? record(record(details.response).data).code;
+            if (typeof code === "number") Object.defineProperty(failure, "feishu", { value: { code } });
+            throw failure;
         }
     }
 
@@ -920,6 +960,7 @@ export class FeishuAdapter implements PlatformAdapter {
             messageId: core.messageId,
             chatType: core.chatType,
             replyToMessageId: core.replyToMessageId,
+            ...(core.threadId ? { threadId: core.threadId, rootId: core.rootId } : {}),
         };
         const payload = {
             scene: "feishu",
@@ -929,6 +970,8 @@ export class FeishuAdapter implements PlatformAdapter {
             messageId: core.messageId,
             text: core.text,
             replyToMessageId: core.replyToMessageId,
+            threadId: core.threadId,
+            rootId: core.rootId,
             source,
             platformData,
         };
@@ -945,7 +988,7 @@ export class FeishuAdapter implements PlatformAdapter {
         };
     }
 
-    private async receiveCardAction(value: unknown, session: AbortController): Promise<RecordValue> {
+    private async receiveCardAction(value: unknown, session: AbortController): Promise<void> {
         const outer = record(value);
         const event = outer.event ? record(outer.event) : outer;
         const context = record(event.context);
@@ -953,7 +996,7 @@ export class FeishuAdapter implements PlatformAdapter {
         const messageId = string(context.open_message_id ?? event.open_message_id);
         const operator = record(event.operator);
         const userRaw = string(operator.open_id);
-        if (!ID_PATTERNS.oc_.test(chatRaw) || !ID_PATTERNS.om_.test(messageId) || !ID_PATTERNS.ou_.test(userRaw)) return {};
+        if (!ID_PATTERNS.oc_.test(chatRaw) || !ID_PATTERNS.om_.test(messageId) || !ID_PATTERNS.ou_.test(userRaw)) return;
         const chatId = compositeId(chatRaw, "oc_");
         const userId = compositeId(userRaw, "ou_");
         const action = record(event.action);
@@ -961,19 +1004,23 @@ export class FeishuAdapter implements PlatformAdapter {
         const eventId = `feishu-card:${string(outer.event_id ?? event.event_id ?? outer.uuid ?? event.uuid ?? event.token)
             || createHash("sha256").update(JSON.stringify([messageId, userRaw, action])).digest("hex")}`;
         const text = `[Card action${string(action.name) ? `: ${string(action.name)}` : ""}] ${JSON.stringify(detail)}`.slice(0, MAX_TEXT_BYTES);
+        const eventTimestamp = timestamp(outer.create_time ?? event.create_time);
         const displayName = string(operator.name) || await this.resolveUserName(userRaw, chatId) || userId;
-        if (session.signal.aborted || this.session !== session) return {};
+        if (session.signal.aborted || this.session !== session) return;
         await this.ensureChatMetadata(chatId);
-        if (session.signal.aborted || this.session !== session) return {};
+        if (session.signal.aborted || this.session !== session) return;
+        let threadContext: RecordValue = {};
+        try { threadContext = await this.getMessage(chatId, messageId); } catch { }
+        if (session.signal.aborted || this.session !== session) return;
         await this.deliverSynthetic(eventId, chatId, this.syntheticNotification({
             chatId, userId, displayName, messageId: eventId, text,
-            timestamp: timestamp(outer.create_time ?? event.create_time),
+            threadId: feishuThreadId(threadContext.threadId), rootId: string(threadContext.rootId) || undefined,
+            timestamp: eventTimestamp,
             chatType: this.chatTypes.get(chatId) === "p2p" ? "private" : "group",
             mentionsAgent: true, replyToMessageId: messageId,
             platformData: { originalType: "card.action.trigger", action, context },
             urgent: true,
         }), session);
-        return {};
     }
 
     private async receiveReaction(value: unknown, action: "added" | "removed", session: AbortController): Promise<void> {
@@ -1002,9 +1049,11 @@ export class FeishuAdapter implements PlatformAdapter {
         const originalSender = record(original.sender);
         const reactedToBot = (originalSender.id_type === "open_id" && originalSender.id === this.botOpenId) || originalSender.open_bot_id === this.botOpenId;
         const normalizedType = chatType === "p2p" ? "private" : "group";
+        const threadId = feishuThreadId(original.thread_id);
         await this.deliverSynthetic(eventId, chatId, this.syntheticNotification({
             chatId, userId, displayName, messageId: eventId, text, timestamp: timestamp(event.action_time),
             chatType: normalizedType, mentionsAgent: reactedToBot, replyToMessageId: messageId,
+            threadId, rootId: feishuRootId(original, messageId, threadId),
             platformData: { originalType: `im.message.reaction.${action === "added" ? "created" : "deleted"}_v1`, reactionAction: action, emoji },
             urgent: reactedToBot || normalizedType === "private",
         }), session);
@@ -1103,12 +1152,13 @@ export class FeishuAdapter implements PlatformAdapter {
                 text = `[${type || "unsupported message"}]`;
         }
         text = text.replace(/@_user_\d+\b|@_all\b/g, key => labels.get(key) ?? key);
+        const threadId = feishuThreadId(message.thread_id);
         return {
             messageId, chatId, userId, displayName: string(sender.sender_name) || string(sender.name) || userId,
             text, timestamp: timestamp(message.create_time), chatType: normalizedChatType(chatType),
             chatTitle: this.chatNames.get(chatId) ?? chatId, isDirectMessage: chatType === "p2p", mentionsAgent: mentions.some(mention => mention.isSelf || mention.isAll), mentions,
             replyToMessageId: string(message.parent_id) || undefined, parentId: string(message.parent_id) || undefined,
-            rootId: string(message.root_id) || undefined, threadId: string(message.thread_id) || undefined,
+            rootId: feishuRootId(message, messageId, threadId), threadId,
             mediaInfo: media.length > 1 ? { ...media[0], attachments: media } : media[0], mediaInfos: media,
         };
     }
@@ -1167,6 +1217,7 @@ export class FeishuAdapter implements PlatformAdapter {
             const data = record(response.data);
             const items = (Array.isArray(data.items) ? data.items : []).map(record);
             const parent = items.find(item => item.message_id === messageId) ?? { ...message, sender };
+            if (parent.deleted) checkBusiness({ code: 230110, msg: "Message deleted during normalization" });
             return this.expandMergedForward({ ...parent, sender: await this.senderWithName(record(parent.sender), chatId) }, items, chatType);
         }
         let resolved = message;
@@ -1267,6 +1318,7 @@ export class FeishuAdapter implements PlatformAdapter {
 
     async handleCall(method: string, args: unknown[]): Promise<unknown> {
         switch (method) {
+            case "feishu.createTopic": return this.createTopic(string(args[0]), string(args[1]), record(args[2]) as FeishuCreateTopicOptions);
             case "feishu.sendText": return this.sendText(string(args[0]), string(args[1]), record(args[2]) as FeishuTextOptions);
             case "feishu.sendMessage": return this.sendMessage(string(args[0]), string(args[1]), args[2], record(args[3]) as FeishuSendOptions);
             case "feishu.sendMedia": return this.sendMedia(string(args[0]), record(args[1]) as unknown as FeishuMediaPayload, record(args[2]) as FeishuSendOptions);
@@ -1279,6 +1331,7 @@ export class FeishuAdapter implements PlatformAdapter {
             case "feishu.streamCardText": return this.streamCardText(string(args[0]), string(args[1]), string(args[2]), string(args[3]), record(args[4]));
             case "feishu.getMessage": return this.getMessage(string(args[0]), string(args[1]));
             case "feishu.getHistory": return this.getHistory(string(args[0]), record(args[1]));
+            case "feishu.getThreadMessages": return this.getThreadMessages(string(args[0]), string(args[1]), record(args[2]));
             case "feishu.searchMessages": return this.searchMessages(string(args[0]), record(args[1]));
             case "feishu.getChat": return this.getChat(string(args[0]));
             case "feishu.getChatMembers": return this.getChatMembers(string(args[0]), record(args[1]));
@@ -1330,6 +1383,22 @@ export class FeishuAdapter implements PlatformAdapter {
         return { ...ack, mentions: mentions.map(({ userId }) => ({ userId })) };
     }
 
+    async createTopic(chatId: string, text: string, options: FeishuCreateTopicOptions = {}): Promise<RecordValue> {
+        this.assertWritable(chatId);
+        const unsafeOptions = options as FeishuTextOptions;
+        if (unsafeOptions.replyToMessageId !== undefined || unsafeOptions.replyInThread !== undefined) {
+            throw new Error("Feishu topic creation does not accept reply options");
+        }
+        const chat = await this.getChat(chatId);
+        const threading = record(chat.threading);
+        if (threading.policy !== "topic_only" || threading.unscopedSend !== "create_thread") {
+            throw new Error("Feishu createTopic requires a topic-only chat");
+        }
+        const ack = await this.sendText(chatId, text, options);
+        if (!ack.threadId) throw new Error("Feishu topic creation response missing thread identifier");
+        return ack;
+    }
+
     async sendMessage(chatId: string, type: string, body: unknown, options: FeishuSendOptions = {}): Promise<RecordValue> {
         this.assertWritable(chatId);
         this.validateOptions(options);
@@ -1345,12 +1414,12 @@ export class FeishuAdapter implements PlatformAdapter {
     private async send(chatId: string, type: string, body: RecordValue, options: FeishuSendOptions): Promise<RecordValue> {
         const client = this.requireClient();
         const session = this.session;
-        if (options.replyToMessageId) await this.getMessage(chatId, options.replyToMessageId);
+        const parent = options.replyToMessageId ? await this.getMessage(chatId, options.replyToMessageId) : undefined;
         if (this.session !== session) throw new Error("Feishu operation cancelled");
         this.assertWritable(chatId);
         const data = { msg_type: type, content: JSON.stringify(body), uuid: options.uuid };
         const response = options.replyToMessageId
-            ? await this.api(() => client.im.v1.message.reply({ path: { message_id: rawId(options.replyToMessageId, "om_") }, data: { ...data, reply_in_thread: options.replyInThread } }))
+            ? await this.api(() => client.im.v1.message.reply({ path: { message_id: rawId(options.replyToMessageId, "om_") }, data: { ...data, reply_in_thread: options.replyInThread ?? (parent?.threadId ? true : undefined) } }))
             : await this.api(() => client.im.v1.message.create({ params: { receive_id_type: "chat_id" }, data: { ...data, receive_id: rawId(chatId, "oc_") } }));
         return this.messageAck(chatId, record(response.data), options);
     }
@@ -1358,13 +1427,14 @@ export class FeishuAdapter implements PlatformAdapter {
     private messageAck(chatId: string, result: RecordValue, options: FeishuSendOptions, extra: RecordValue = {}): RecordValue {
         const messageId = rawId(result.message_id, "om_");
         if (result.chat_id !== undefined && rawId(result.chat_id, "oc_") !== rawId(chatId, "oc_")) throw new Error("Feishu response chat mismatch");
+        const threadId = feishuThreadId(result.thread_id);
         return {
             messageId,
             chatId: compositeId(chatId, "oc_"),
             senderUserId: `feishu:${this.botOpenId}`,
             replyToMessageId: string(result.parent_id) || options.replyToMessageId,
-            rootId: string(result.root_id) || undefined,
-            threadId: string(result.thread_id) || undefined,
+            rootId: feishuRootId(result, messageId, threadId),
+            threadId,
             ...extra,
         };
     }
@@ -1376,11 +1446,11 @@ export class FeishuAdapter implements PlatformAdapter {
         if (Buffer.byteLength(JSON.stringify(variables)) > MAX_CONTENT_BYTES) throw new Error("Feishu card variables too large");
         const message = this.requireClient().im.v1.message;
         if (options.replyToMessageId) {
-            await this.getMessage(chatId, options.replyToMessageId);
+            const parent = await this.getMessage(chatId, options.replyToMessageId);
             if (!message.replyByCard) throw new Error("Feishu template card reply API unavailable");
             const response = await this.api(() => message.replyByCard!({
                 path: { message_id: rawId(options.replyToMessageId, "om_") },
-                data: { template_id: templateId, template_variable: variables, reply_in_thread: options.replyInThread, uuid: options.uuid },
+                data: { template_id: templateId, template_variable: variables, reply_in_thread: options.replyInThread ?? (parent.threadId ? true : undefined), uuid: options.uuid },
             }));
             return this.messageAck(chatId, record(response.data), options, { templateId });
         }
@@ -1572,6 +1642,110 @@ export class FeishuAdapter implements PlatformAdapter {
         if (!message || message.deleted || rawId(message.chat_id, "oc_") !== chat) throw new Error("Feishu message chat mismatch or message unavailable");
         if (string(message.msg_type ?? message.message_type) === "merge_forward") return this.expandMergedForward(message, records, string(message.chat_type));
         return this.normalize(message, await this.senderWithName(record(message.sender), compositeId(chat, "oc_")), string(message.chat_type));
+    }
+
+    async getThreadMessages(chatId: string, reference: string, options: RecordValue = {}): Promise<RecordValue> {
+        const chat = rawId(chatId, "oc_");
+        const referenceId = feishuThreadId(reference);
+        if (!referenceId) throw new Error("Feishu invalid thread identifier");
+        const pageToken = string(options.pageToken);
+        const messageReference = referenceId.startsWith("om_");
+        const continuationKey = (id: string, token: string) => JSON.stringify([chat, id, token]);
+        const continuation = pageToken ? this.threadContinuations.get(continuationKey(referenceId, pageToken)) : undefined;
+        const requestedSortType = options.sortType === "desc" ? "desc" : options.sortType === "asc" ? "asc" : undefined;
+        if (continuation && requestedSortType && requestedSortType !== continuation.sortType) {
+            throw new Error("Feishu thread pagination sort type mismatch");
+        }
+        const sortType = requestedSortType ?? continuation?.sortType ?? "asc";
+        let threadId = continuation?.threadId ?? referenceId;
+        let referenceRootId: string | undefined;
+        let referenceMessage: RecordValue | undefined;
+        const readRawMessageInChat = async (id: string): Promise<RecordValue> => {
+            const response = await this.api(() => this.requireClient().im.v1.message.get({
+                path: { message_id: rawId(id, "om_") },
+                params: { with_sender_name: true, card_msg_content_type: CARD_MSG_CONTENT_TYPE },
+            }));
+            const data = record(response.data);
+            const message = (Array.isArray(data.items) ? data.items : []).map(record).find(item => item.message_id === id);
+            if (!message) throw new Error("Feishu root message unavailable");
+            if (message.chat_id !== chat) throw new Error("Feishu message chat mismatch");
+            return message;
+        };
+        if (threadId.startsWith("om_")) {
+            referenceMessage = await readRawMessageInChat(referenceId);
+            referenceRootId = string(referenceMessage.root_id) || undefined;
+            if (!referenceRootId && !referenceMessage.deleted && !referenceMessage.parent_id) {
+                referenceRootId = string(referenceMessage.message_id);
+            }
+            const resolvedThreadId = feishuThreadId(referenceMessage.thread_id);
+            if (!resolvedThreadId?.startsWith("omt_")) throw new Error(referenceMessage.deleted ? "Feishu thread reference deleted" : "Feishu thread unresolved");
+            threadId = resolvedThreadId;
+        }
+        const list = this.requireClient().im.v1.message.list;
+        if (!list) throw new Error("Feishu history API unavailable");
+        const response = await this.api(() => list({ params: {
+            container_id_type: "thread",
+            container_id: threadId,
+            page_size: Math.max(1, Math.min(50, Number(options.pageSize) || 50)),
+            sort_type: sortType === "desc" ? "ByCreateTimeDesc" : "ByCreateTimeAsc",
+            ...(pageToken ? { page_token: pageToken } : {}),
+            with_sender_name: true,
+            card_msg_content_type: CARD_MSG_CONTENT_TYPE,
+        } }));
+        const data = record(response.data);
+        const records = (Array.isArray(data.items) ? data.items : []).map(record);
+        for (const item of records) {
+            if (item.chat_id !== chat || item.thread_id && item.thread_id !== threadId) throw new Error("Feishu thread message mismatch");
+        }
+        const listedRoot = records.find(item => item.thread_id === threadId && !string(item.root_id) && !string(item.parent_id));
+        const normalizeThreadMessage = (message: RecordValue) => this.normalizeMessage(message, record(message.sender), string(message.chat_type) || "group", false);
+        const normalizedItems = await Promise.all(records.filter(item => item !== listedRoot && !item.deleted).map(async (message) => {
+            try {
+                return await normalizeThreadMessage(message);
+            } catch (error) {
+                if (record(record(error).feishu).code !== 230110) throw error;
+                return undefined;
+            }
+        }));
+        const items = normalizedItems.filter((item): item is RecordValue => item !== undefined);
+        const nextPageToken = string(data.page_token) || undefined;
+        const result = { threadId, sortType, items, hasMore: data.has_more === true, pageToken: nextPageToken };
+        if (result.hasMore && nextPageToken) {
+            const state = { threadId, sortType };
+            this.threadContinuations.set(continuationKey(referenceId, nextPageToken), state);
+            this.threadContinuations.set(continuationKey(threadId, nextPageToken), state);
+            trimMap(this.threadContinuations, THREAD_CONTINUATION_LIMIT);
+        }
+        if (pageToken) return result;
+        const listedRootId = string(listedRoot?.message_id) || string(records.find(item => item.root_id)?.root_id) || undefined;
+        const rootId = referenceRootId ?? listedRootId ?? await this.dependencies.getThreadRoot?.(compositeId(chat, "oc_"), threadId);
+        if (!rootId) return result;
+        const deletedRoot = { ...result, rootMessage: null };
+        if (referenceMessage?.deleted && referenceMessage.message_id === rootId) {
+            return deletedRoot;
+        }
+        if (listedRoot?.message_id === rootId) {
+            if (listedRoot.deleted) return deletedRoot;
+            try {
+                return { ...result, rootMessage: await normalizeThreadMessage(listedRoot) };
+            } catch (error) {
+                if (record(record(error).feishu).code !== 230110) throw error;
+                return deletedRoot;
+            }
+        }
+        // All three root sources are scoped to this chat and thread.
+        try {
+            const root = await readRawMessageInChat(rootId);
+            const tombstoneWithoutThread = root.deleted === true && root.thread_id == null;
+            if (root.thread_id !== threadId && !tombstoneWithoutThread) {
+                throw new Error("Feishu root thread mismatch");
+            }
+            if (root.deleted) return deletedRoot;
+            return { ...result, rootMessage: await normalizeThreadMessage(root) };
+        } catch (error) {
+            if (record(record(error).feishu).code !== 230110) throw error;
+            return deletedRoot;
+        }
     }
 
     async getHistory(chatId: string, options: RecordValue = {}): Promise<RecordValue> {
@@ -1893,17 +2067,21 @@ export class FeishuAdapter implements PlatformAdapter {
         const response = await this.api(() => client.im.v1.chat.get({ path: { chat_id: id }, params: { user_id_type: "open_id" } }));
         const data = record(response.data);
         const name = string(data.name) || id;
+        const chatMode = string(data.chat_mode);
+        const groupMessageType = string(data.group_message_type);
         const composite = compositeId(id, "oc_");
         this.chatNames.set(composite, name);
-        this.chatTypes.set(composite, data.chat_mode === "p2p" ? "p2p" : "group");
+        this.chatTypes.set(composite, chatMode === "p2p" ? "p2p" : "group");
         trimMap(this.chatNames, 1000);
         trimMap(this.chatTypes, 1000);
         return {
             chatId: composite,
             title: name,
             name,
-            chatType: data.chat_mode === "p2p" ? "private" : "group",
-            chatMode: string(data.chat_mode) || undefined,
+            chatType: chatMode === "p2p" ? "private" : "group",
+            chatMode: chatMode || undefined,
+            groupMessageType: groupMessageType || undefined,
+            threading: feishuThreadingTopology(chatMode, groupMessageType),
             description: string(data.description),
             avatar: string(data.avatar) || undefined,
             ownerId: string(data.owner_id) ? compositeId(data.owner_id, "ou_") : undefined,

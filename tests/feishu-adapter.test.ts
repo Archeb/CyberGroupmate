@@ -11,6 +11,195 @@ import { createFeishuHttpInstance, FeishuAdapter, type FeishuAdapterDependencies
 const config = { appId: "cli_0123456789abcdef", appSecret: "secret-never-in-errors" };
 const time = "1767225600123";
 
+it("separates a Feishu topic root from the thread reply list", async () => {
+    const f = fixture();
+    const root = { ...f.messages.get("om_parent"), message_id: "om_root", thread_id: "omt_thread" };
+    const reply = { ...root, message_id: "om_reply", root_id: "om_root", parent_id: "om_root" };
+    f.messages.set("om_root", root);
+    f.client.im.v1.message.list = async () => ({ code: 0, data: { items: [root, reply], has_more: false } });
+    await f.adapter.start();
+    try {
+        const page = await f.adapter.getThreadMessages("feishu:oc_chat", "omt_thread");
+        assert.deepEqual((page.items as Array<{ messageId: string }>).map(item => item.messageId), ["om_reply"]);
+        assert.equal((page.rootMessage as { messageId: string }).messageId, "om_root");
+        assert.equal((page.rootMessage as { rootId: string }).rootId, "om_root");
+    } finally { await f.adapter.stop(); }
+});
+
+it("assigns an inbound Feishu topic root its own root id", async () => {
+    const f = fixture();
+    await f.adapter.start();
+    try {
+        await f.connections[0].receive(incoming({ message_id: "om_root", thread_id: "omt_thread" }));
+        assert.equal(f.events[0].threadId, "omt_thread");
+        assert.equal(f.events[0].rootId, "om_root");
+    } finally { await f.adapter.stop(); }
+});
+
+it("assigns a newly created Feishu topic its own root id", async () => {
+    const f = fixture();
+    f.client.im.v1.chat.get = async () => ({ code: 0, data: {
+        name: "Topic group",
+        chat_mode: "group",
+        group_message_type: "thread",
+    } });
+    f.client.im.v1.message.create = async payload => ({ code: 0, data: {
+        message_id: "om_topic_root",
+        chat_id: payload!.data.receive_id,
+        thread_id: "omt_new_topic",
+    } });
+    await f.adapter.start();
+    try {
+        const ack = await f.adapter.createTopic("feishu:oc_chat", "New topic");
+        assert.equal(ack.threadId, "omt_new_topic");
+        assert.equal(ack.rootId, "om_topic_root");
+    } finally { await f.adapter.stop(); }
+});
+
+it("empty thread pages use a known root mapping and still validate root ownership", async () => {
+    const f = fixture({ getThreadRoot: () => "om_root" });
+    f.messages.set("om_root", { ...f.messages.get("om_parent"), message_id: "om_root", thread_id: "omt_empty" });
+    f.client.im.v1.message.list = async () => ({ code: 0, data: { items: [], has_more: false } });
+    await f.adapter.start();
+    try {
+        const page = await f.adapter.getThreadMessages("feishu:oc_chat", "omt_empty");
+        assert.equal((page.rootMessage as any).messageId, "om_root");
+        f.messages.get("om_root").chat_id = "oc_other";
+        await assert.rejects(f.adapter.getThreadMessages("feishu:oc_chat", "omt_empty"), /mismatch/);
+    } finally { await f.adapter.stop(); }
+});
+
+it("thread reads resolve reply references and never treat a foreign root as deleted", async () => {
+    const f = fixture();
+    f.messages.set("om_child", { ...f.messages.get("om_parent"), message_id: "om_child", root_id: "om_root", thread_id: "omt_thread" });
+    f.messages.set("om_root", { ...f.messages.get("om_parent"), message_id: "om_root", thread_id: "omt_thread" });
+    f.client.im.v1.message.list = async payload => {
+        assert.equal(payload?.params.container_id, "omt_thread");
+        return { code: 0, data: { items: [f.messages.get("om_child")], has_more: false } };
+    };
+    await f.adapter.start();
+    try {
+        const page = await (f.adapter as any).getThreadMessages("oc_chat", "om_child");
+        assert.equal(page.rootMessage.messageId, "om_root");
+        f.messages.get("om_root").chat_id = "oc_other";
+        await assert.rejects((f.adapter as any).getThreadMessages("oc_chat", "om_child"), /mismatch/);
+    } finally { await f.adapter.stop(); }
+});
+
+it("thread reads report an unresolved root for an empty page", async () => {
+    const f = fixture();
+    f.client.im.v1.message.list = async () => ({ code: 0, data: { items: [], has_more: false } });
+    await f.adapter.start();
+    try {
+        const page = await (f.adapter as any).getThreadMessages("oc_chat", "omt_empty");
+        assert.equal(Object.hasOwn(page, "rootMessage"), false);
+    } finally { await f.adapter.stop(); }
+});
+
+it("continues an om_ thread read after the root is withdrawn", async () => {
+    const f = fixture();
+    const root = { ...f.messages.get("om_parent"), message_id: "om_root", thread_id: "omt_thread" };
+    const child = { ...root, message_id: "om_child", root_id: "om_root" };
+    const get = f.client.im.v1.message.get;
+    f.messages.set("om_root", root);
+    f.client.im.v1.message.list = async payload => {
+        assert.equal(payload?.params.container_id, "omt_thread");
+        switch (payload?.params.page_token) {
+            case "next": return { code: 0, data: { items: [child], has_more: true, page_token: "last" } };
+            case "last": return { code: 0, data: { items: [], has_more: false } };
+            default: return { code: 0, data: { items: [], has_more: true, page_token: "next" } };
+        }
+    };
+    await f.adapter.start();
+    try {
+        const first = await f.adapter.getThreadMessages("oc_chat", "om_root");
+        assert.equal(first.pageToken, "next");
+        let referenceReads = 0;
+        f.client.im.v1.message.get = async payload => {
+            referenceReads++;
+            if (payload?.path.message_id === "om_root") throw feishuError(230110, "withdrawn");
+            return get(payload);
+        };
+        assert.equal(first.threadId, "omt_thread");
+        for (const reference of ["om_root", first.threadId]) {
+            const page = await f.adapter.getThreadMessages("oc_chat", reference, { pageToken: first.pageToken });
+            assert.equal((page.items as Array<{ messageId: string }>)[0].messageId, "om_child");
+            assert.equal(Object.hasOwn(page, "rootMessage"), false);
+            assert.equal(page.pageToken, "last");
+            const last = await f.adapter.getThreadMessages("oc_chat", reference, { pageToken: page.pageToken });
+            assert.equal(last.hasMore, false);
+        }
+        assert.equal(referenceReads, 0);
+        await assert.rejects(f.adapter.getThreadMessages("oc_other", "om_root", { pageToken: first.pageToken }), /230110/);
+        assert.equal(referenceReads, 1);
+    } finally { await f.adapter.stop(); }
+});
+
+it("preserves descending sort order when continuing a Feishu thread page", async () => {
+    const f = fixture();
+    const sortTypes: string[] = [];
+    f.client.im.v1.message.list = async payload => {
+        sortTypes.push(payload!.params.sort_type!);
+        return payload?.params.page_token
+            ? { code: 0, data: { items: [], has_more: false } }
+            : { code: 0, data: { items: [], has_more: true, page_token: "next" } };
+    };
+    await f.adapter.start();
+    try {
+        const first = await f.adapter.getThreadMessages("oc_chat", "omt_thread", { sortType: "desc" });
+        assert.equal(first.sortType, "desc");
+        const next = await f.adapter.getThreadMessages("oc_chat", first.threadId as string, { pageToken: first.pageToken });
+        assert.equal(next.sortType, "desc");
+        assert.deepEqual(sortTypes, ["ByCreateTimeDesc", "ByCreateTimeDesc"]);
+    } finally { await f.adapter.stop(); }
+});
+
+it("acknowledges a card action while its thread lookup is still pending", async () => {
+    const f = fixture();
+    const message = { ...f.messages.get("om_parent"), root_id: "om_root", thread_id: "omt_thread" };
+    let release: () => void = () => {};
+    const lookup = new Promise<void>(resolve => { release = resolve; });
+    let acknowledged = false;
+    let acknowledgedAtLookup: boolean | undefined;
+    f.client.im.v1.message.get = async () => {
+        acknowledgedAtLookup = acknowledged;
+        await lookup;
+        return { code: 0, data: { items: [message] } };
+    };
+    await f.adapter.start();
+    try {
+        const action = { event_id: "evt_card", event: { operator: { open_id: "ou_user", name: "Alice" }, action: { name: "approve" }, context: { open_chat_id: "oc_chat", open_message_id: "om_parent" } } };
+        const ack = f.connections[0].handlers["card.action.trigger"](action).then(result => {
+            acknowledged = true;
+            return result;
+        });
+        await waitFor(() => acknowledgedAtLookup !== undefined);
+        assert.equal(acknowledgedAtLookup, true);
+        assert.deepEqual(await ack, {});
+        assert.equal(f.events.length, 0);
+        release();
+        await waitFor(() => f.events.length === 1);
+        assert.equal(f.events[0].threadId, "omt_thread");
+        assert.equal(f.events[0].rootId, "om_root");
+    } finally {
+        release();
+        await f.adapter.stop();
+    }
+});
+
+it("thread reply defaults follow the replied message and respect explicit false for templates too", async () => {
+    const f = fixture();
+    f.messages.get("om_parent").thread_id = "omt_thread";
+    await f.adapter.start();
+    try {
+        await f.adapter.sendText("oc_chat", "thread reply", { replyToMessageId: "om_parent" });
+        assert.equal(f.calls.find(call => call.method === "reply")?.payload.data.reply_in_thread, true);
+        f.calls.length = 0;
+        await f.adapter.sendText("oc_chat", "main reply", { replyToMessageId: "om_parent", replyInThread: false });
+        assert.equal(f.calls.find(call => call.method === "reply")?.payload.data.reply_in_thread, false);
+    } finally { await f.adapter.stop(); }
+});
+
 /** 模拟飞书 SDK 抛出的业务错误：code 挂在不可枚举的 error.feishu 上。 */
 function feishuError(code: number, msg: string): Error {
     const error = new Error(`Feishu API business failure (${code})`);
@@ -454,13 +643,14 @@ describe("Feishu adapter ingress edges", () => {
 
     it("delivers card actions and reactions through the standard message pipeline", async () => {
         const f = fixture();
-        f.messages.set("om_bot", { message_id: "om_bot", chat_id: "oc_chat", chat_type: "group", msg_type: "text", body: { content: '{"text":"bot message"}' }, sender: { id: "ou_bot", id_type: "open_id" }, create_time: time });
+        f.messages.set("om_bot", { message_id: "om_bot", chat_id: "oc_chat", chat_type: "group", thread_id: "omt_thread", msg_type: "text", body: { content: '{"text":"bot message"}' }, sender: { id: "ou_bot", id_type: "open_id" }, create_time: time });
         await f.adapter.start();
         try {
             await f.connections[0].handlers["card.action.trigger"]({
                 event_id: "evt_card", create_time: time,
                 event: { operator: { open_id: "ou_user", name: "Alice" }, action: { name: "approve", value: { choice: "yes" } }, context: { open_chat_id: "oc_chat", open_message_id: "om_bot" } },
             });
+            await waitFor(() => f.events.length === 1);
             await f.connections[0].handlers["im.message.reaction.created_v1"]({
                 event_id: "evt_reaction",
                 event: { message_id: "om_bot", user_id: { open_id: "ou_reactor" }, reaction_type: { emoji_type: "THUMBSUP" }, action_time: time },
@@ -472,6 +662,8 @@ describe("Feishu adapter ingress edges", () => {
             assert.equal(f.events[1].displayName, "Reactor");
             assert.equal(f.events[1].text, "[👍 表态] 给消息点了「赞」");
             assert.equal(f.events[1].mentionsAgent, true);
+            assert.equal(f.events[1].threadId, "omt_thread");
+            assert.equal(f.events[1].rootId, "om_bot");
             assert.equal((f.events[1].payload as any).platformData.originalType, "im.message.reaction.created_v1");
         } finally { await f.adapter.stop(); }
     });
@@ -651,6 +843,7 @@ describe("Feishu adapter ingress edges", () => {
             await f.adapter.stop();
             release({ code: 0, data: { user: { name: "Alice" } } });
             await delivery;
+            await new Promise(resolve => setImmediate(resolve));
             assert.equal(f.events.length, 0);
         }
     });
@@ -1005,6 +1198,36 @@ describe("Feishu adapter host boundary edges", () => {
         } finally { await f.adapter.stop(); }
     });
 
+    it("classifies Feishu chat-level threading topology", async () => {
+        const f = fixture();
+        await f.adapter.start();
+        try {
+            for (const [data, expected] of [
+                [
+                    { name: "Legacy topic group", chat_mode: "topic" },
+                    { kind: "embedded", policy: "topic_only", unscopedSend: "create_thread" },
+                ],
+                [
+                    { name: "Thread-form group", chat_mode: "group", group_message_type: "thread" },
+                    { kind: "embedded", policy: "topic_only", unscopedSend: "create_thread" },
+                ],
+                [
+                    { name: "Ordinary group", chat_mode: "group", group_message_type: "chat" },
+                    { kind: "embedded", policy: "optional", unscopedSend: "main_feed" },
+                ],
+                [
+                    { name: "Direct", chat_mode: "p2p" },
+                    { kind: "embedded", policy: "optional", unscopedSend: "main_feed" },
+                ],
+            ] as const) {
+                f.client.im.v1.chat.get = async () => ({ code: 0, data });
+                const chat = await f.adapter.getChat("oc_chat");
+                assert.equal(chat.groupMessageType, data.group_message_type);
+                assert.deepEqual(chat.threading, expected);
+            }
+        } finally { await f.adapter.stop(); }
+    });
+
     it("requests full card content for message reads and history", async () => {
         const f = fixture();
         const fullCard = {
@@ -1119,6 +1342,63 @@ describe("Feishu adapter host boundary edges", () => {
         } finally { await f.adapter.stop(); }
     });
 
+    it("creates a new topic only in topic-only chats", async () => {
+        const f = fixture();
+        f.client.im.v1.chat.get = async () => ({ code: 0, data: {
+            name: "Topic group",
+            chat_mode: "group",
+            group_message_type: "thread",
+        } });
+        f.client.im.v1.message.create = async payload => {
+            f.calls.push({ method: "create", payload });
+            return { code: 0, data: {
+                message_id: "om_topic_root",
+                chat_id: payload!.data.receive_id,
+                thread_id: "omt_new_topic",
+            } };
+        };
+        await f.adapter.start();
+        try {
+            const ack = await f.adapter.createTopic("feishu:oc_chat", "New topic", {
+                uuid: "topic-request",
+                mentions: [{ userId: "feishu:ou_user", displayName: "Alice" }],
+            });
+            assert.equal(ack.messageId, "om_topic_root");
+            assert.equal(ack.threadId, "omt_new_topic");
+            const create = f.calls.find(call => call.method === "create")!.payload;
+            assert.equal(create.params.receive_id_type, "chat_id");
+            assert.equal(create.data.receive_id, "oc_chat");
+            assert.equal(create.data.uuid, "topic-request");
+            assert.equal(JSON.parse(create.data.content).text, '<at user_id="ou_user">Alice</at> New topic');
+
+            f.client.im.v1.message.create = async payload => ({ code: 0, data: {
+                message_id: "om_unconfirmed_root",
+                chat_id: payload!.data.receive_id,
+            } });
+            await assert.rejects(
+                f.adapter.createTopic("oc_chat", "Unconfirmed topic"),
+                /missing thread identifier/,
+            );
+
+            await assert.rejects(
+                f.adapter.createTopic("oc_chat", "Not a new topic", { replyToMessageId: "om_parent" } as any),
+                /does not accept reply options/,
+            );
+
+            f.calls.length = 0;
+            f.client.im.v1.chat.get = async () => ({ code: 0, data: {
+                name: "Ordinary group",
+                chat_mode: "group",
+                group_message_type: "chat",
+            } });
+            await assert.rejects(
+                f.adapter.createTopic("oc_chat", "Must not become a main-feed message"),
+                /topic-only chat/,
+            );
+            assert.equal(f.calls.some(call => call.method === "create"), false);
+        } finally { await f.adapter.stop(); }
+    });
+
     it("rejects business failures and strips secrets from transport errors", async () => {
         const f = fixture();
         await f.adapter.start();
@@ -1188,7 +1468,7 @@ describe("Feishu adapter host boundary edges", () => {
             assert.equal(f.adapter.canHandle("feishu.searchMessages"), true);
             assert.equal(f.adapter.canHandle("feishu.addReaction"), false);
             assert.deepEqual(f.adapter.getWriteMethods(), [
-                "feishu.sendText", "feishu.sendMessage", "feishu.sendMedia", "feishu.sendSticker",
+                "feishu.createTopic", "feishu.sendText", "feishu.sendMessage", "feishu.sendMedia", "feishu.sendSticker",
                 "feishu.sendTemplateCard", "feishu.sendCard", "feishu.updateTemplateCard", "feishu.updateCard", "feishu.patchCard", "feishu.streamCardText",
                 "feishu.leaveChat",
             ]);

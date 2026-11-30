@@ -11,6 +11,104 @@ import { transformNotebookCode } from "../src/sandbox/notebook-scope.js";
 import { createPromiseTracker } from "../src/sandbox/promise-tracker.js";
 import type { FeishuClient } from "../src/sandbox/modules/feishu/feishu.js";
 
+it("does not deduplicate implicit thread replies against explicit main-channel replies", async () => {
+    for (const modes of [[undefined, false], [false, undefined]]) {
+        const setup = harness(async method => method === "feishu.resolveReplyRoute" ? true : { messageId: "om_sent" });
+        for (const replyInThread of modes) await setup.proxy.sendText("oc_test", "same text", { replyToMessageId: "om_parent", ...(replyInThread !== undefined ? { replyInThread } : {}) });
+        assert.equal(setup.calls.filter(call => call.method === "feishu.sendText").length, 2);
+        assert.equal(await setup.proxy.sendText("oc_test", "same text", { replyToMessageId: "om_parent", ...(modes[1] !== undefined ? { replyInThread: modes[1] } : {}) }), null);
+    }
+});
+
+it("allows an automatic reply again after its root gains a thread", async () => {
+    let hasThread = false;
+    const destinations: boolean[] = [];
+    const h = harness(async (method, args) => {
+        if (method === "feishu.resolveReplyRoute") return hasThread;
+        const options = args?.[2] as { replyInThread?: boolean };
+        const inThread = options.replyInThread ?? hasThread;
+        destinations.push(inThread);
+        if (inThread) hasThread = true;
+        return { messageId: `om_sent_${destinations.length}`, threadId: inThread ? "omt_thread" : undefined };
+    });
+    const options = { replyToMessageId: "om_root" };
+    await h.proxy.sendText("oc_test", "same text", options);
+    await h.proxy.sendText("oc_test", "create thread", { ...options, replyInThread: true });
+    assert.notEqual(await h.proxy.sendText("oc_test", "same text", options), null);
+    assert.equal(await h.proxy.sendText("oc_test", "same text", options), null);
+    assert.deepEqual(destinations, [false, true, true]);
+});
+
+it("pins the automatic reply destination before a pending request resolves", async () => {
+    let hasThread = false;
+    let release!: (value: unknown) => void;
+    let markStarted!: () => void;
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+    const h = harness(async (method) => {
+        if (method === "feishu.resolveReplyRoute") return hasThread;
+        markStarted();
+        return new Promise(resolve => { release = resolve; });
+    });
+    const options = { replyToMessageId: "om_root" };
+    const first = h.proxy.sendText("oc_test", "same text", options);
+    const duplicate = h.proxy.sendText("oc_test", "same text", options);
+    await started;
+    hasThread = true;
+    release({ messageId: "om_sent" });
+    const results = await Promise.all([first, duplicate]);
+    assert.equal(results.filter(Boolean).length, 1);
+    const sends = h.calls.filter(call => call.method === "feishu.sendText");
+    assert.equal(sends.length, 1);
+    assert.equal((sends[0].args?.[2] as { replyInThread?: boolean }).replyInThread, false);
+});
+
+it("does not send or record dedup history when automatic reply lookup fails", async () => {
+    const h = harness(async method => {
+        if (method === "feishu.resolveReplyRoute") throw new Error("parent unavailable");
+        return { messageId: "om_sent" };
+    });
+    await assert.rejects(h.proxy.sendText("oc_test", "same text", { replyToMessageId: "om_root" }), /parent unavailable/);
+    assert.deepEqual(h.calls.map(call => call.method), ["feishu.resolveReplyRoute"]);
+    assert.equal(h.history.size, 0);
+});
+
+for (const method of ["sendMessage", "sendTemplateCard", "sendCard"] as const) {
+    it(`snapshots ${method} payload before resolving an automatic reply`, async () => {
+        let release!: () => void;
+        const metadata = new Promise<void>(resolve => { release = resolve; });
+        const h = harness(async hostMethod => {
+            if (hostMethod === "feishu.resolveReplyRoute") {
+                await metadata;
+                return true;
+            }
+            return { messageId: "om_sent" };
+        }, ["fixture-blocked"]);
+        const payload = { nested: { text: "safe fixture" } };
+        const snapshot = structuredClone(payload);
+        const options = { replyToMessageId: "om_root" };
+        const send = (body: typeof payload) => {
+            switch (method) {
+                case "sendMessage":
+                    return h.proxy.sendMessage("oc_test", "text", body, options);
+                case "sendTemplateCard":
+                    return h.proxy.sendTemplateCard("oc_test", "template", body, options);
+                case "sendCard":
+                    return h.proxy.sendCard("oc_test", body, options);
+            }
+        };
+        const sending = send(payload);
+        payload.nested.text = "fixture-blocked";
+        release();
+        await sending;
+        const calls = h.calls.filter(call => call.method === `feishu.${method}`);
+        assert.equal(calls.length, 1);
+        assert.deepEqual(calls[0].args?.[method === "sendCard" ? 1 : 2], snapshot);
+        assert.equal(h.events.find(event => event.type === "system.agent_message_sent")?.text, JSON.stringify(snapshot));
+        assert.equal(await send(snapshot), null);
+        assert.equal(h.calls.filter(call => call.method === `feishu.${method}`).length, 1);
+    });
+}
+
 function harness(callHost: CapabilityRegistryEnv["callHost"], bannedWords: string[] = [], deduplicate = true) {
     const outputs: string[] = [];
     const events: Record<string, unknown>[] = [];
@@ -34,6 +132,35 @@ function harness(callHost: CapabilityRegistryEnv["callHost"], bannedWords: strin
 }
 
 describe("Feishu proxy acknowledgement boundary", () => {
+    it("creates and records a new topic through the dedicated host route", async () => {
+        const h = harness(async () => ({
+            messageId: "om_topic_root",
+            chatId: "feishu:oc_test",
+            threadId: "omt_new_topic",
+        }));
+        const ack = await h.proxy.createTopic("oc_test", "New topic", {
+            mentions: [{ userId: "feishu:ou_user", displayName: "Alice" }],
+        });
+        assert.equal(ack?.messageId, "om_topic_root");
+        assert.equal(ack?.threadId, "omt_new_topic");
+        assert.equal(h.calls[0].method, "feishu.createTopic");
+        assert.equal(h.calls[0].args?.[0], "feishu:oc_test");
+        assert.match((h.calls[0].args?.[2] as { uuid: string }).uuid, /^[0-9a-f-]{36}$/);
+        assert.equal(h.events[0].threadId, "omt_new_topic");
+        assert.equal(await h.proxy.createTopic("feishu:oc_test", "New topic", {
+            mentions: [{ userId: "feishu:ou_user", displayName: "Alice" }],
+        }), null);
+        assert.equal(h.calls.length, 1);
+
+        const unconfirmed = harness(async () => ({ messageId: "om_topic_root" }));
+        await assert.rejects(
+            unconfirmed.proxy.createTopic("oc_test", "Unconfirmed topic"),
+            /did not return a threadId/,
+        );
+        assert.deepEqual(unconfirmed.events, []);
+        assert.equal(unconfirmed.history.size, 0);
+    });
+
     it("rejects missing message IDs without success output, events, or dedup history", async () => {
         for (const result of [undefined, null, {}, { messageId: "" }, { messageId: "   " }, { id: "om_wrong_field" }, { messageId: 42 }, { messageId: "om_failed", ok: false }, { messageId: "om_failed", success: false }]) {
             for (const media of [false, true]) {
@@ -144,7 +271,7 @@ describe("Feishu caption acknowledgement boundary", () => {
             replyToMessageId: "om_media", parentId: "om_media", rootId: "om_root", threadId: "omt_thread",
             mentions: [{ userId: "feishu:ou_target" }],
         };
-        const h = harness(async () => ({
+        const h = harness(async method => method === "feishu.resolveReplyRoute" ? true : ({
             messageId: "om_media", chatId: "feishu:oc_test", text: "", senderUserId: "feishu:ou_bot",
             replyToMessageId: "om_actual_parent", rootId: "om_root", threadId: "omt_thread",
             additionalMessages: [caption, caption, { ...caption, messageId: "om_second", text: "second caption" }],
@@ -189,29 +316,33 @@ describe("Feishu caption acknowledgement boundary", () => {
     });
 
     it("generates a request uuid per host operation without mutating options or retrying", async () => {
-        const h = harness(async () => { throw new Error("failed"); });
+        const h = harness(async method => {
+            if (method === "feishu.resolveReplyRoute") return false;
+            throw new Error("failed");
+        });
         const options = { replyToMessageId: "om_parent" };
         await assert.rejects(h.proxy.sendText("oc_test", "hello", options), /failed/);
-        assert.equal(h.calls.length, 1);
-        await assert.rejects(h.proxy.sendMedia("oc_test", { type: "photo", path: "a.png" }), /failed/);
         assert.equal(h.calls.length, 2);
-        const uuids = h.calls.map(call => (call.args?.[2] as { uuid: string }).uuid);
+        await assert.rejects(h.proxy.sendMedia("oc_test", { type: "photo", path: "a.png" }), /failed/);
+        assert.equal(h.calls.length, 3);
+        const sends = h.calls.filter(call => call.method.startsWith("feishu.send"));
+        const uuids = sends.map(call => (call.args?.[2] as { uuid: string }).uuid);
         assert.ok(uuids.every(uuid => /^[0-9a-f-]{36}$/.test(uuid)));
         assert.notEqual(uuids[0], uuids[1]);
         assert.deepEqual(options, { replyToMessageId: "om_parent" });
         await assert.rejects(h.proxy.sendText("oc_test", "hello", { uuid: "explicit" }), /failed/);
-        assert.equal((h.calls[2].args?.[2] as { uuid: string }).uuid, "explicit");
+        assert.equal((h.calls[3].args?.[2] as { uuid: string }).uuid, "explicit");
     });
 });
 
 describe("Feishu local media boundary", () => {
     it("resolves outbound paths against workspace and preserves host media metadata", async () => {
         const mediaInfo = { type: "photo", fileId: "img_test", mimeType: "image/png" };
-        const h = harness(async () => ({ messageId: "om_sent", mediaInfo }));
+        const h = harness(async method => method === "feishu.resolveReplyRoute" ? false : { messageId: "om_sent", mediaInfo });
         h.env.workspace = resolve("test-workspace");
         const proxy = createFeishuClientProxy(h.env, h.history, true, []);
         await proxy.sendMedia("oc_test", { type: "photo", path: "media/a.png", caption: "caption" }, { replyToMessageId: "om_parent" });
-        assert.equal((h.calls[0].args?.[1] as { path: string }).path, resolve("test-workspace/media/a.png"));
+        assert.equal((h.calls[1].args?.[1] as { path: string }).path, resolve("test-workspace/media/a.png"));
         assert.equal(h.events[0].text, "");
         assert.equal(h.events[0].replyToMessageId, "om_parent");
         assert.deepEqual(h.events[0].mediaInfo, mediaInfo);
@@ -372,7 +503,11 @@ describe("Feishu sandbox API boundary", () => {
 
     it("forwards sticker and card operations and archives only newly sent messages", async () => {
         let messageId = 0;
-        const h = harness(async method => method.startsWith("feishu.send") ? { messageId: `om_sent_${++messageId}` } : { updated: true });
+        const h = harness(async method => {
+            if (method === "feishu.resolveReplyRoute") return false;
+            if (method.startsWith("feishu.send")) return { messageId: `om_sent_${++messageId}` };
+            return { updated: true };
+        });
         await h.proxy.sendSticker("oc_test", "feishu-media:sticker", { replyToMessageId: "om_parent" });
         await h.proxy.sendTemplateCard("oc_test", "template_1", { title: "Hello" });
         await h.proxy.sendCard("oc_test", { schema: "2.0" });
@@ -382,18 +517,18 @@ describe("Feishu sandbox API boundary", () => {
         await h.proxy.streamCardText("oc_test", "om_card", "answer", "partial", { sequence: 12 });
 
         assert.deepEqual(h.calls.map(call => call.method), [
-            "feishu.sendSticker", "feishu.sendTemplateCard", "feishu.sendCard", "feishu.updateTemplateCard",
+            "feishu.resolveReplyRoute", "feishu.sendSticker", "feishu.sendTemplateCard", "feishu.sendCard", "feishu.updateTemplateCard",
             "feishu.updateCard", "feishu.patchCard", "feishu.streamCardText",
         ]);
-        assert.deepEqual(h.calls[1].args?.slice(0, 3), ["feishu:oc_test", "template_1", { title: "Hello" }]);
-        assert.deepEqual(h.calls[4].args, ["feishu:oc_test", "om_card", { schema: "2.0" }, { sequence: 10 }]);
+        assert.deepEqual(h.calls[2].args?.slice(0, 3), ["feishu:oc_test", "template_1", { title: "Hello" }]);
+        assert.deepEqual(h.calls[5].args, ["feishu:oc_test", "om_card", { schema: "2.0" }, { sequence: 10 }]);
         assert.equal(h.events.filter(event => event.type === "system.agent_message_sent").length, 3);
     });
 
     it("provides Feishu-only execution guidance without relying on generated docs", async () => {
         const { getPlatformExecutionGuidance } = await import("../src/subagent/code-act-executor.js");
         const guidance = getPlatformExecutionGuidance("feishu");
-        for (const term of ["feishu:oc_x", "om_x", "replyToMessageId", "replyInThread", "mentions", "sendMedia", "photo", "document", "audio", "video", "10 MiB", "30 MiB", "markdown", "callApi", "getHistory", "sendSticker", "sendTemplateCard", "streamCardText", "forwardedMessages", "card.action.trigger", "additionalMessages", "captionError", "readUsers"]) {
+        for (const term of ["feishu:oc_x", "om_x", "replyToMessageId", "replyInThread", "mentions", "createTopic", "groupMessageType", "threading", "sendMedia", "photo", "document", "audio", "video", "10 MiB", "30 MiB", "markdown", "callApi", "getHistory", "sendSticker", "sendTemplateCard", "streamCardText", "forwardedMessages", "card.action.trigger", "additionalMessages", "captionError", "readUsers"]) {
             assert.ok(guidance.includes(term), term);
         }
         for (const platform of ["telegram", "discord", "onebot"]) {
@@ -407,8 +542,8 @@ describe("Feishu sandbox API boundary", () => {
         const module = registry.find(entry => entry.name === "feishu");
         assert.ok(module);
         assert.deepEqual(module.methods.map(method => method.name).sort(), [
-            "callApi", "downloadMedia", "getBotInfo", "getChat", "getChatAnnouncement", "getChatMembers",
-            "getChatMenu", "getHistory", "getMessage", "leaveChat", "patchCard", "searchMessages", "sendCard",
+            "callApi", "createTopic", "downloadMedia", "getBotInfo", "getChat", "getChatAnnouncement", "getChatMembers",
+            "getChatMenu", "getHistory", "getMessage", "getThreadMessages", "leaveChat", "patchCard", "searchMessages", "sendCard",
             "sendMedia", "sendMessage", "sendSticker", "sendTemplateCard", "sendText", "streamCardText",
             "updateCard", "updateTemplateCard",
         ]);

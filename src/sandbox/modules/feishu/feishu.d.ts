@@ -8,6 +8,44 @@ export interface FeishuTextOptions extends FeishuSendOptions {
     mentions?: Array<{ userId: string; displayName?: string }>;
 }
 
+export interface FeishuCreateTopicOptions {
+    uuid?: string;
+    mentions?: Array<{ userId: string; displayName?: string }>;
+}
+
+export type ThreadingTopology =
+    | { kind: "none" }
+    | {
+        kind: "embedded";
+        policy: "optional" | "topic_only";
+        unscopedSend: "main_feed" | "default_thread" | "create_thread";
+        defaultThreadId?: string;
+    }
+    | {
+        kind: "child_chat";
+        policy: "optional" | "topic_only";
+        unscopedSend: "main_feed" | "create_thread" | "unsupported";
+        parentChatId?: string;
+    };
+
+export interface FeishuChatInfo {
+    chatId: string;
+    title: string;
+    name: string;
+    chatType: "private" | "group";
+    chatMode?: string;
+    groupMessageType?: "chat" | "thread";
+    threading: ThreadingTopology;
+    description: string;
+    avatar?: string;
+    ownerId?: string;
+    ownerIdType?: string;
+    userCount?: number;
+    external: boolean;
+    chatTag?: string;
+    chatStatus?: string;
+}
+
 export interface FeishuMedia {
     type: "photo" | "document" | "audio" | "video";
     path: string;
@@ -154,6 +192,13 @@ export interface FeishuCardUpdateOptions {
 }
 
 export interface FeishuClient {
+    /**
+     * 首页接受话题 ID（omt_）或消息 ID（om_）。续页请使用返回的 threadId、pageToken 和 sortType。
+     * 首页的 rootMessage 为根消息，已撤回时为 null，无法确定根消息时省略。续页不返回根消息。
+     */
+    getThreadMessages(chatId: string, threadId: string, options?: { pageSize?: number; pageToken?: string; sortType?: "asc" | "desc" }): Promise<{ threadId: string; sortType: "asc" | "desc"; items: unknown[]; rootMessage?: Record<string, unknown> | null; hasMore: boolean; pageToken?: string }>;
+    /** 在话题群或话题形式群中创建一个新的文本话题。普通群会拒绝，不会退化为主频道消息。 */
+    createTopic(chatId: string, text: string, options?: FeishuCreateTopicOptions): Promise<FeishuMessageAck | null>;
     sendText(chatId: string, text: string, options?: FeishuTextOptions): Promise<FeishuMessageAck | null>;
     /** 发送飞书原生 text/post/interactive/share_chat/share_user 消息。 */
     sendMessage(chatId: string, type: "text" | "post" | "interactive" | "share_chat" | "share_user", content: Record<string, unknown>, options?: FeishuSendOptions): Promise<FeishuMessageAck | null>;
@@ -176,7 +221,8 @@ export interface FeishuClient {
      * 未指定 filter.chat_ids 时按应用可见范围搜索。
      */
     searchMessages(query: string, options?: FeishuSearchOptions): Promise<FeishuSearchResult>;
-    getChat(chatId: string): Promise<unknown>;
+    /** 获取群资料及通用 threading 拓扑；话题群和话题形式群的 policy 为 topic_only。 */
+    getChat(chatId: string): Promise<FeishuChatInfo>;
     /** 群成员列表。飞书该接口不返回机器人成员。 */
     getChatMembers(chatId: string, options?: { pageSize?: number; pageToken?: string; maxPages?: number; memberIdType?: "user_id" | "union_id" | "open_id" }): Promise<FeishuChatMembersResult>;
     /** 读取群菜单。飞书仅支持 chat_mode=group 的群。 */
