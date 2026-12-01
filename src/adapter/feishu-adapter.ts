@@ -18,6 +18,7 @@ const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_CONTENT_BYTES = 256 * 1024;
 const MAX_TEXT_BYTES = 20 * 1024;
 const TIMEOUT_MS = 30_000;
+const DOWNLOAD_TIMEOUT_MS = 120_000;
 const DEDUP_LIMIT = 10_000;
 const THREAD_CONTINUATION_LIMIT = 1_000;
 const CHAT_MEMBER_PAGE_SIZE = 100;
@@ -1059,7 +1060,7 @@ export class FeishuAdapter implements PlatformAdapter {
         }), session);
     }
 
-    private normalize(message: RecordValue, sender: RecordValue, chatType?: string): RecordValue {
+    private normalize(message: RecordValue, sender: RecordValue, chatType?: string, mediaOwner?: Pick<MediaReference, "chatId" | "messageId">): RecordValue {
         const messageId = rawId(message.message_id, "om_");
         const chatId = compositeId(message.chat_id, "oc_");
         const senderId = record(sender.sender_id).open_id ?? sender.open_bot_id ?? (sender.id_type === "open_id" ? sender.id : undefined);
@@ -1083,7 +1084,7 @@ export class FeishuAdapter implements PlatformAdapter {
         const media: MediaInfo[] = [];
         const addMedia = (key: unknown, resourceType: "image" | "file", name?: unknown, size?: unknown, mediaType?: MediaInfo["type"]) => {
             if (typeof key !== "string" || !/^[A-Za-z0-9_-]{1,512}$/.test(key)) return;
-            const ref: MediaReference = { chatId, messageId, key, type: resourceType };
+            const ref: MediaReference = { chatId, messageId, ...mediaOwner, key, type: resourceType };
             const fileId = encodeReference(ref);
             media.push({ type: mediaType ?? (resourceType === "image" ? "photo" : "document"), fileId, uniqueFileId: uniqueId(ref), ...(mediaType === "sticker" ? { sendableFileId: fileId } : {}), fileName: string(name) || undefined, fileSize: typeof size === "number" && Number.isFinite(size) && size >= 0 ? size : undefined });
         };
@@ -1173,13 +1174,23 @@ export class FeishuAdapter implements PlatformAdapter {
             childrenByParent.set(upperMessageId, children);
         }
 
+        // 转发返回的 key 属于接收会话中的合并消息，不属于原会话的子消息。
+        // 下载时重新读取此父消息校验 key，不能用子消息 ID 绕过跨会话限制。
+        const mediaOwner = { chatId: compositeId(parent.chat_id, "oc_"), messageId: rawId(parent.message_id, "om_") };
         let remainingMessages = 100;
         const expand = (message: RecordValue, inheritedChatType: string | undefined, ancestors: ReadonlySet<string>): RecordValue => {
-            const { mediaInfo: _mediaInfo, mediaInfos: _mediaInfos, ...base } = this.normalize(
+            const { mediaInfo: _mediaInfo, mediaInfos, ...base } = this.normalize(
                 message,
                 record(message.sender),
                 string(message.chat_type) || inheritedChatType,
+                mediaOwner,
             );
+            // 飞书仍不支持下载贴纸；不要生成看似可用的转发贴纸引用。
+            const media = (mediaInfos as MediaInfo[]).filter(item => item.type !== "sticker");
+            if (media.length > 0) {
+                base.mediaInfo = media.length > 1 ? { ...media[0], attachments: media } : media[0];
+                base.mediaInfos = media;
+            }
             const messageId = string(message.message_id);
             if (!messageId || ancestors.has(messageId)) return base;
 
@@ -1195,6 +1206,14 @@ export class FeishuAdapter implements PlatformAdapter {
             }
             if (children.length === 0) return base;
 
+            const allMedia = [...new Map([
+                ...media,
+                ...children.flatMap(child => (child.mediaInfos as MediaInfo[] | undefined) ?? []),
+            ].map(item => [item.fileId, item])).values()];
+            if (allMedia.length > 0) {
+                base.mediaInfo = allMedia.length > 1 ? { ...allMedia[0], attachments: allMedia } : allMedia[0];
+                base.mediaInfos = allMedia;
+            }
             const text = ["[Merged forwarded messages]", ...children.map(child => {
                 const author = string(child.displayName) || string(child.userId);
                 return `- ${author}: ${string(child.text).replace(/\n/g, "\n  ")}`;
@@ -2400,7 +2419,7 @@ export class FeishuAdapter implements PlatformAdapter {
         const ref = parseReference(fileId);
         if (chatId !== undefined && compositeId(chatId, "oc_") !== ref.chatId || messageId !== undefined && rawId(messageId, "om_") !== ref.messageId || uniqueFileId !== undefined && uniqueFileId !== uniqueId(ref)) throw new Error("Feishu media ownership mismatch");
         const message = await this.getMessage(ref.chatId, ref.messageId);
-        const media = (message.mediaInfos as MediaInfo[]).find(item => item.fileId === encodeReference(ref));
+        const media = (message.mediaInfos as MediaInfo[] | undefined)?.find(item => item.fileId === encodeReference(ref));
         if (!media) throw new Error("Feishu resource does not belong to message");
         if (media.fileSize !== undefined && media.fileSize > MAX_DOWNLOAD_BYTES) throw new Error("Feishu media too large");
         const fileName = typeof media.fileName === "string" && media.fileName ? media.fileName : undefined;
@@ -2428,7 +2447,8 @@ export class FeishuAdapter implements PlatformAdapter {
                 }
                 return Buffer.concat(chunks, size);
             };
-            const buffer = await bounded(collect(), this.requestTimeoutMs, undefined, () => stream?.destroy());
+            // 100 MB 的文件传输不能沿用普通 API 的 30 秒总时限；请求头仍使用原超时。
+            const buffer = await bounded(collect(), DOWNLOAD_TIMEOUT_MS, undefined, () => stream?.destroy());
             if (ref.type === "image" && mimeType === undefined && fileName === undefined) {
                 mimeType = sniffImageMime(buffer);
             }

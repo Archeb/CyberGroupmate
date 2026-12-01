@@ -785,7 +785,7 @@ describe("Feishu adapter ingress edges", () => {
         } finally { await f.adapter.stop(); }
     });
 
-    it("omits unsupported downloadable references for merged-forward media", async () => {
+    it("binds merged-forward media to the receiving parent and revalidates membership before downloading", async () => {
         for (const count of [1, 2]) {
             const f = fixture();
             const base = f.messages.get("om_parent");
@@ -793,13 +793,36 @@ describe("Feishu adapter ingress edges", () => {
             for (let i = 0; i < count; i++) {
                 f.messages.set(`om_child_${i}`, { ...base, message_id: `om_child_${i}`, upper_message_id: "om_merge", msg_type: "image", body: { content: JSON.stringify({ image_key: `img_child_${i}` }) } });
             }
+            for (let i = 0; i < count; i++) f.messages.get(`om_child_${i}`).chat_id = "oc_source";
+            f.client.im.v1.messageResource.get = async payload => {
+                assert.equal(payload?.path.message_id, "om_merge");
+                assert.equal(payload?.params.type, "image");
+                assert.match(payload!.path.file_key, /^img_child_/);
+                return { getReadableStream: () => Readable.from([Buffer.from("forwarded image")]), headers: {}, writeFile: async () => {} };
+            };
             await f.adapter.start();
             try {
                 const merged = await f.adapter.getMessage("oc_chat", "om_merge");
-                assert.equal(merged.mediaInfo, undefined);
-                assert.equal(merged.mediaInfos, undefined);
-                assert.ok((merged.forwardedMessages as any[]).every(child => child.mediaInfo === undefined && child.mediaInfos === undefined));
-                assert.equal(f.calls.filter(call => call.method === "resource").length, 0);
+                const media = merged.mediaInfos as any[];
+                assert.equal(media?.length, count);
+                const children = merged.forwardedMessages as any[];
+                for (const child of children) {
+                    const ref = child.mediaInfo;
+                    const decoded = JSON.parse(Buffer.from(ref.fileId.slice(13), "base64url").toString());
+                    assert.equal(decoded.chatId, "feishu:oc_chat");
+                    assert.equal(decoded.messageId, "om_merge");
+                    assert.equal(await f.adapter.downloadMedia(ref.fileId, "oc_chat", "om_merge").then(bytes => bytes.toString()), "forwarded image");
+                    await assert.rejects(f.adapter.downloadMedia(ref.fileId, "oc_source", "om_merge"), /ownership mismatch/);
+                    await assert.rejects(f.adapter.getMessage("oc_chat", child.messageId), /chat mismatch/);
+                }
+                const ref = children[0].mediaInfo;
+                f.messages.get("om_child_0").upper_message_id = "om_unrelated";
+                await assert.rejects(f.adapter.downloadMedia(ref.fileId, "oc_chat", "om_merge"), /does not belong/);
+                f.messages.get("om_child_0").upper_message_id = "om_merge";
+                f.messages.get("om_child_0").deleted = true;
+                await assert.rejects(f.adapter.downloadMedia(ref.fileId, "oc_chat", "om_merge"), /does not belong/);
+                f.messages.get("om_merge").deleted = true;
+                await assert.rejects(f.adapter.downloadMedia(ref.fileId, "oc_chat", "om_merge"), /unavailable/);
             } finally { await f.adapter.stop(); }
         }
     });

@@ -237,6 +237,7 @@ export interface FeishuClient {
     getBotInfo(): Promise<FeishuBotInfo>;
     /** 机器人主动退群（飞书允许机器人随时将自己移出群组）。 */
     leaveChat(chatId: string): Promise<{ chatId: string; left: boolean }>;
+    /** 返回 Downloads 内路径。合并转发附件使用返回的 fileId、当前 chatId 和合并转发父消息的 messageId，不使用子消息的原会话 ID。文件最多 100 MiB，传输超时为 120 秒。 */
     downloadMedia(fileId: string, chatId?: string, messageId?: string, uniqueFileId?: string): Promise<string>;
     /**
      * 调用受控的飞书 IM 原生 API。chatId 是安全归属上下文；payload 保持 SDK 的 { path, params, data } 形状。
