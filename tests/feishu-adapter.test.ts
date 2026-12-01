@@ -1278,6 +1278,99 @@ describe("Feishu adapter host boundary edges", () => {
         } finally { await f.adapter.stop(); }
     });
 
+    it("reads post markdown from content_v2 so read-back keeps the formatting the group rendered", async () => {
+        const f = fixture();
+        const md = "**加粗** 和 `行内代码`\n\n| 列A | 列B |\n|---|---|\n| 1 | 2 |\n\n[链接](https://example.com)";
+        const content = {
+            title: "",
+            content: [[{ tag: "text", text: "加粗", style: ["bold"] }, { tag: "text", text: " 和 行内代码", style: [] }], [{ tag: "a", href: "https://example.com", text: "链接" }]],
+            content_v2: [[{ tag: "md", text: md }]],
+        };
+        f.messages.set("om_post_md", {
+            message_id: "om_post_md", chat_id: "oc_chat", chat_type: "group", msg_type: "post",
+            body: { content: JSON.stringify(content) }, sender: { id: "ou_user", id_type: "open_id" }, create_time: time,
+        });
+        await f.adapter.start();
+        try {
+            const message = await f.adapter.getMessage("oc_chat", "om_post_md");
+            assert.equal(message.text, md);
+        } finally { await f.adapter.stop(); }
+    });
+
+    it("returns human-readable text in send acknowledgements instead of raw payload JSON", async () => {
+        const f = fixture();
+        await f.adapter.start();
+        try {
+            const post = await f.adapter.sendMessage("oc_chat", "post", { zh_cn: { title: "标题", content: [[{ tag: "md", text: "**加粗**" }], [{ tag: "a", href: "https://example.com", text: "链接" }]] } });
+            assert.equal(post.text, "标题\n**加粗**\n链接");
+            const card = await f.adapter.sendMessage("oc_chat", "interactive", { schema: "2.0", body: { elements: [{ tag: "markdown", content: "**卡片正文**" }] } });
+            assert.equal(card.text, "**卡片正文**");
+            const template = await f.adapter.sendTemplateCard("oc_chat", "template_1", { title: "Hello" });
+            assert.equal(template.text, "[Template card template_1]");
+        } finally { await f.adapter.stop(); }
+    });
+
+    it("reads card text in document order, labelling non-text elements and dropping callback values", async () => {
+        const f = fixture();
+        const card = {
+            schema: "2.0",
+            header: { title: "部署结果", subtitle: "env-67", template: "blue" },
+            body: { elements: [
+                { tag: "markdown", content: "**成功** 10/10，详情见 [日志](https://example.com/log)" },
+                { tag: "hr" },
+                { tag: "img", alt: { content: "架构图" }, img_key: "img_x" },
+                { tag: "plain_text", content: "耗时 3 分钟" },
+                { tag: "button", text: { content: "确定" }, type: "primary", value: { action: "ok", id: 1 } },
+                { tag: "button", text: { content: "确定" }, type: "default", value: { action: "ok", id: 2 } },
+                { tag: "select_static", placeholder: { content: "选环境" }, options: [{ text: "生产", value: "prod" }, { text: "预发", value: "pre" }] },
+                { tag: "note", elements: [{ tag: "plain_text", content: "由 Chobits 生成" }] },
+                { tag: "column_set", columns: [{ elements: [{ tag: "markdown", content: "左栏" }] }, { elements: [{ tag: "markdown", content: "右栏" }] }] },
+            ] },
+        };
+        f.messages.set("om_card_order", {
+            message_id: "om_card_order", chat_id: "oc_chat", chat_type: "group", msg_type: "interactive",
+            body: { content: JSON.stringify(card) }, sender: { id: "ou_user", id_type: "open_id" }, create_time: time,
+        });
+        await f.adapter.start();
+        try {
+            const message = await f.adapter.getMessage("oc_chat", "om_card_order");
+            assert.equal(message.text, [
+                "部署结果", "env-67", "**成功** 10/10，详情见 [日志](https://example.com/log)", "---", "[Image] 架构图", "耗时 3 分钟",
+                "[Button] 确定", "[Button] 确定", "[Select] 选环境：生产 / 预发", "由 Chobits 生成", "左栏 | 右栏",
+            ].join("\n"));
+        } finally { await f.adapter.stop(); }
+    });
+
+    it("flattens hr and media nodes in post messages and exposes the video as media", async () => {
+        const f = fixture();
+        const content = { title: "", content: [[{ tag: "text", text: "上" }], [{ tag: "hr" }], [{ tag: "media", file_key: "file_v1", image_key: "img_v1" }], [{ tag: "text", text: "下" }]] };
+        f.messages.set("om_post_media", {
+            message_id: "om_post_media", chat_id: "oc_chat", chat_type: "group", msg_type: "post",
+            body: { content: JSON.stringify(content) }, sender: { id: "ou_user", id_type: "open_id" }, create_time: time,
+        });
+        await f.adapter.start();
+        try {
+            const message = await f.adapter.getMessage("oc_chat", "om_post_media");
+            assert.equal(message.text, "上\n---\n[Video]\n下");
+            assert.deepEqual((message.mediaInfos as any[]).map(item => item.type), ["video", "photo"]);
+        } finally { await f.adapter.stop(); }
+    });
+
+    it("rejects 1.0 interactive cards before any API call and points at the 2.0 structure", async () => {
+        const f = fixture();
+        await f.adapter.start();
+        try {
+            const v1 = { config: { wide_screen_mode: true }, elements: [{ tag: "markdown", content: "**x**" }] };
+            await assert.rejects(f.adapter.sendMessage("oc_chat", "interactive", v1), /schema "2\.0".*card-json-v2-structure\.md/);
+            await assert.rejects(f.adapter.sendCard("oc_chat", v1), /schema "2\.0"/);
+            await assert.rejects(f.adapter.updateCard("oc_chat", "om_parent", v1), /schema "2\.0"/);
+            assert.equal(f.calls.filter(call => ["create", "cardCreate", "cardConvert", "cardUpdate"].includes(call.method)).length, 0);
+            const v2 = { schema: "2.0", body: { elements: [{ tag: "markdown", content: "**x**" }] } };
+            assert.equal((await f.adapter.sendMessage("oc_chat", "interactive", v2)).messageId, "om_sent");
+            assert.equal((await f.adapter.sendCard("oc_chat", v2)).cardId, "card_1");
+        } finally { await f.adapter.stop(); }
+    });
+
     it("backfills beyond filtered pages and the SDK page limit from the later cutoff", async () => {
         for (const watermarkTimestamp of ["2026-01-01T00:00:00.123Z", "2025-12-30T00:00:00.123Z"]) {
             const f = fixture();
