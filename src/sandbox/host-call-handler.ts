@@ -1089,10 +1089,23 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
                     const ctx = policy();
                     const rawFacts = options?.scope === "topics"
                         ? []
-                        : scrubFactsByVisibility(memory.vectorSearchFacts(queryEmbedding, limit), ctx, method).kept;
+                        : scrubFactsByVisibility(
+                            memory.vectorSearchFactsAsync
+                                ? await memory.vectorSearchFactsAsync(queryEmbedding, limit)
+                                : memory.vectorSearchFacts(queryEmbedding, limit),
+                            ctx,
+                            method,
+                        ).kept;
                     const rawTopics = options?.scope === "facts"
                         ? []
-                        : scrubRowsByVisibility(memory.vectorSearchTopics(queryEmbedding, limit, topicChatId), (t) => t.chatId, ctx, method).kept;
+                        : scrubRowsByVisibility(
+                            memory.vectorSearchTopicsAsync
+                                ? await memory.vectorSearchTopicsAsync(queryEmbedding, limit, topicChatId)
+                                : memory.vectorSearchTopics(queryEmbedding, limit, topicChatId),
+                            (t) => t.chatId,
+                            ctx,
+                            method,
+                        ).kept;
                     const factResults = rawFacts.map((fact) => ({
                         type: "fact" as const,
                         content: `[${fact.subject} · ${fact.category}] ${fact.content}`,

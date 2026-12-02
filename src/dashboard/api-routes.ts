@@ -1146,17 +1146,18 @@ export function createApiRouter(deps: DashboardDeps, bridge: EventBridge): Route
     });
 
     // ─── Memory: User / Group ───
-    router.get("/memory/user/:userId", async (req, res) => {
+    router.get("/memory/user/:userId", (req, res) => {
         try {
             const userId = req.params.userId;
             const chatId = qs(req.query.chatId) || undefined;
             const identity = deps.memory.getPersonIdentity(userId);
-            let profiles: unknown[] = [];
-            if (chatId) {
-                profiles = deps.memory.getProfilesForChat(chatId).filter((p: any) => p.userId === userId);
-            }
-            const facts = await deps.memory.recall(userId, { maxResults: 20 });
-            res.json({ identity, profiles, facts });
+            const globalProfile = deps.memory.getPersonProfile(userId);
+            const profiles = chatId
+                ? deps.memory.getProfilesForChat(chatId).filter((p: any) => p.userId === userId)
+                : deps.memory.getProfilesForUser(userId);
+            // 按 subject 索引精确查用户事实，避免拿 userId 触发全库 topics_vec 语义 KNN
+            const facts = deps.memory.listCoreFacts({ subject: userId, limit: 20 }).items;
+            res.json({ identity, globalProfile, profiles, facts });
         } catch (err) {
             res.status(500).json({ error: String(err) });
         }

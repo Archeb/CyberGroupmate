@@ -43,7 +43,9 @@
 
   onMount(() => {
     fetchStats();
-    statsTimer = setInterval(fetchStats, 3000);
+    statsTimer = setInterval(() => {
+      if (!document.hidden) fetchStats();
+    }, 3000);
   });
   onDestroy(() => {
     if (statsTimer) clearInterval(statsTimer);

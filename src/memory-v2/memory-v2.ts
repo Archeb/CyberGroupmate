@@ -30,6 +30,7 @@ import {
 import { callLLMWithFallback, type ChatMessage, type LLMConfig as LlmCallConfig } from "../core/llm.js";
 import { loadPromptFile, registerCacheClear } from "../core/prompt-loader.js";
 import { SafeUpdateBuilder, SafeSelectBuilder } from "./query-builder.js";
+import { VectorSearchWorkerClient } from "./vector-search-client.js";
 import type {
     IMemoryStoreV2,
     AssociatedMemory,
@@ -63,6 +64,20 @@ import type {
 } from "./types.js";
 
 const log = createLogger("memory-v2");
+
+const TOPIC_COLUMNS_NO_EMBEDDING =
+    "id, pipeline_topic_id, chat_id, label, summary, key_points, participants, keywords, message_ids, message_count, started_at, ended_at, sentiment, related_topic_ids, was_engaged, intervention_count, associated_memories, callback_potential, created_at, updated_at";
+
+const TOPIC_COLUMNS_NO_EMBEDDING_T =
+    "t.id, t.pipeline_topic_id, t.chat_id, t.label, t.summary, t.key_points, t.participants, t.keywords, t.message_ids, t.message_count, t.started_at, t.ended_at, t.sentiment, t.related_topic_ids, t.was_engaged, t.intervention_count, t.associated_memories, t.callback_potential, t.created_at, t.updated_at";
+
+const FACT_COLUMNS_NO_EMBEDDING =
+    "id, content, category, subject, confidence, visibility, source_chat_id";
+
+const FACT_COLUMNS_NO_EMBEDDING_CF =
+    "cf.id, cf.content, cf.category, cf.subject, cf.confidence, cf.visibility, cf.source_chat_id";
+
+const VECTOR_SLOW_QUERY_WARN_MS = 1000;
 
 // ─── JSON 工具函数 ───
 
@@ -204,26 +219,46 @@ registerCacheClear(() => {
  */
 export class MemoryStoreV2 implements IMemoryStoreV2 {
     private db: Database.Database;
+    private readonly dbPath: string;
     private embeddingConfig?: EmbeddingConfig;
+    private vectorWorker: VectorSearchWorkerClient | null = null;
+    private readonly vectorWorkerEnabled: boolean;
+    private readonly vectorSearchTimeoutMs?: number;
     /** sqlite-vec 扩展是否可用 */
     public sqliteVecAvailable = false;
 
     constructor(dbPath: string, options?: {
         embeddingConfig?: EmbeddingConfig;
+        enableVectorWorker?: boolean;
+        vectorSearchTimeoutMs?: number;
     }) {
+        this.dbPath = dbPath;
         this.db = new Database(dbPath);
         this.db.pragma("journal_mode = WAL");
         this.db.pragma("foreign_keys = ON");
         this.embeddingConfig = options?.embeddingConfig;
+        this.vectorWorkerEnabled = options?.enableVectorWorker ?? true;
+        this.vectorSearchTimeoutMs = options?.vectorSearchTimeoutMs;
         this.initTables();
         this.sqliteVecAvailable = this.tryLoadSqliteVec();
         if (this.sqliteVecAvailable) {
             this.initVecTables();
         }
+        if (this.vectorWorkerEnabled) {
+            const client = new VectorSearchWorkerClient({
+                dbPath: this.dbPath,
+                enableSqliteVec: this.sqliteVecAvailable,
+                timeoutMs: this.vectorSearchTimeoutMs,
+            });
+            if (client.isSupported()) {
+                this.vectorWorker = client;
+            }
+        }
         log.info("Memory V2 SQLite 初始化完成", {
             dbPath,
             hasEmbedding: !!this.embeddingConfig,
             sqliteVec: this.sqliteVecAvailable,
+            vectorWorker: !!this.vectorWorker,
         });
     }
 
@@ -572,6 +607,10 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         try { this.db.exec(`ALTER TABLE message_log ADD COLUMN media_info TEXT`); } catch { /* 列已存在 */ }
         try { this.db.exec(`ALTER TABLE message_log ADD COLUMN access_control_blocked INTEGER NOT NULL DEFAULT 0`); } catch { /* 列已存在 */ }
         try { this.db.exec(`ALTER TABLE message_log ADD COLUMN access_control_released INTEGER NOT NULL DEFAULT 0`); } catch { /* 列已存在 */ }
+        // 部分索引：仅索引尚未放行的被拦截消息，避免 count/getPendingAccessControlMessages 退化为全行扫描
+        try {
+            this.db.exec(`CREATE INDEX IF NOT EXISTS idx_msglog_ac_pending ON message_log(chat_id, timestamp) WHERE access_control_blocked = 1 AND access_control_released = 0`);
+        } catch { /* index */ }
 
         // Sticker 描述缓存表
         this.db.exec(`
@@ -1561,10 +1600,11 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
 
                 if (vecRows.length === 0) return [];
 
-                // 用 topic_id 查主表获取完整数据
+                // 用 topic_id 查主表获取完整数据（排除 embedding BLOB 避免额外大页读取）
                 const result: Array<TopicNode & { similarity: number }> = [];
+                const selectTopic = this.db.prepare(`SELECT ${TOPIC_COLUMNS_NO_EMBEDDING} FROM topics WHERE id = ?`);
                 for (const vr of vecRows) {
-                    const row = this.db.prepare("SELECT * FROM topics WHERE id = ?").get(vr.topic_id) as Record<string, unknown> | undefined;
+                    const row = selectTopic.get(vr.topic_id) as Record<string, unknown> | undefined;
                     if (row) {
                         result.push({
                             ...this.rowToTopicNode(row),
@@ -1639,10 +1679,11 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
                 if (vecRows.length === 0) return [];
 
                 const result: Array<{ id: string; content: string; category: FactCategory; subject: string; confidence: number; similarity: number; visibility?: "private" | "contextual" | "public"; sourceChatId?: string | null }> = [];
+                const selectFact = this.db.prepare(
+                    `SELECT ${FACT_COLUMNS_NO_EMBEDDING} FROM core_facts WHERE id = ? AND (expires_at IS NULL OR expires_at > datetime('now'))`
+                );
                 for (const vr of vecRows) {
-                    const row = this.db.prepare(
-                        "SELECT * FROM core_facts WHERE id = ? AND (expires_at IS NULL OR expires_at > datetime('now'))"
-                    ).get(vr.fact_id) as Record<string, unknown> | undefined;
+                    const row = selectFact.get(vr.fact_id) as Record<string, unknown> | undefined;
                     if (row) {
                         result.push({
                             id: row.id as string,
@@ -1707,6 +1748,133 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             topScore: result[0]?.similarity.toFixed(3) ?? 0,
         });
         return result;
+    }
+
+    /**
+     * 异步向量搜索 topics（优先通过 worker_threads 只读连接执行，避免冷读阻塞主线程事件循环）
+     */
+    async vectorSearchTopicsAsync(
+        queryEmbedding: Float32Array,
+        limit: number = 10,
+        chatId?: string,
+    ): Promise<Array<TopicNode & { similarity: number }>> {
+        if (!this.vectorWorker) {
+            return this.vectorSearchTopics(queryEmbedding, limit, chatId);
+        }
+        const startedAt = Date.now();
+        const metric = this.embeddingConfig?.similarityMetric ?? "cosine";
+        const rows = await this.vectorWorker.searchTopics(queryEmbedding, limit, chatId, metric);
+        const durationMs = Date.now() - startedAt;
+        if (durationMs >= VECTOR_SLOW_QUERY_WARN_MS) {
+            log.warn("vectorSearchTopicsAsync 慢查询", { durationMs, chatId: chatId ?? "global", limit, returned: rows.length });
+        }
+        return rows.map(({ row, similarity }) => ({
+            ...this.rowToTopicNode(row),
+            similarity,
+        }));
+    }
+
+    /**
+     * 异步向量搜索 core_facts（优先通过 worker_threads 只读连接执行，避免冷读阻塞主线程事件循环）
+     */
+    async vectorSearchFactsAsync(
+        queryEmbedding: Float32Array,
+        limit: number = 10,
+        categories?: FactCategory[],
+    ): Promise<Array<{ id: string; content: string; category: FactCategory; subject: string; confidence: number; similarity: number; visibility?: "private" | "contextual" | "public"; sourceChatId?: string | null }>> {
+        if (!this.vectorWorker) {
+            return this.vectorSearchFacts(queryEmbedding, limit, categories);
+        }
+        const startedAt = Date.now();
+        const metric = this.embeddingConfig?.similarityMetric ?? "cosine";
+        const rows = await this.vectorWorker.searchFacts(queryEmbedding, limit, categories, metric);
+        const durationMs = Date.now() - startedAt;
+        if (durationMs >= VECTOR_SLOW_QUERY_WARN_MS) {
+            log.warn("vectorSearchFactsAsync 慢查询", { durationMs, categories: categories?.length ?? 0, limit, returned: rows.length });
+        }
+        return rows.map(({ row, similarity }) => ({
+            id: row.id as string,
+            content: row.content as string,
+            category: row.category as FactCategory,
+            subject: row.subject as string,
+            confidence: row.confidence as number,
+            similarity,
+            visibility: (row.visibility as "private" | "contextual" | "public") ?? undefined,
+            sourceChatId: (row.source_chat_id as string | null) ?? null,
+        }));
+    }
+
+    /**
+     * 异步向量搜索 session_digests（优先通过 worker_threads 只读连接执行）
+     */
+    async vectorSearchSessionDigestsAsync(
+        queryEmbedding: Float32Array,
+        limit: number = 10,
+    ): Promise<Array<SessionDigestEntry & { similarity: number }>> {
+        if (!this.vectorWorker) {
+            return this.vectorSearchSessionDigests(queryEmbedding, limit);
+        }
+        const startedAt = Date.now();
+        const metric = this.embeddingConfig?.similarityMetric ?? "cosine";
+        const rows = await this.vectorWorker.searchSessionDigests(queryEmbedding, limit, metric);
+        const durationMs = Date.now() - startedAt;
+        if (durationMs >= VECTOR_SLOW_QUERY_WARN_MS) {
+            log.warn("vectorSearchSessionDigestsAsync 慢查询", { durationMs, limit, returned: rows.length });
+        }
+        return rows.map(({ row, similarity }) => ({
+            ...this.rowToSessionDigest(row),
+            similarity,
+        }));
+    }
+
+    /**
+     * 裁剪过期的冷话题向量（仅清理 topics_vec，保留 topics 主表与 topics_fts 全文索引）。
+     * 用于控制 topics_vec 长期体积，防止暴力 KNN 扫描无限膨胀。
+     */
+    pruneTopicVectors(options?: {
+        retentionDays?: number;
+        keepEngaged?: boolean;
+        minCallbackPotential?: number;
+    }): { pruned: number; remaining: number } {
+        if (!this.sqliteVecAvailable) {
+            return { pruned: 0, remaining: 0 };
+        }
+        const retentionDays = Math.max(1, Math.floor(options?.retentionDays ?? 90));
+        const keepEngaged = options?.keepEngaged ?? true;
+        const minCallbackPotential = options?.minCallbackPotential ?? 60;
+        const cutoffIso = new Date(Date.now() - retentionDays * 86400000).toISOString();
+
+        const conditions = ["started_at < ?"];
+        const params: unknown[] = [cutoffIso];
+        if (keepEngaged) {
+            conditions.push("COALESCE(was_engaged, 0) = 0");
+        }
+        if (minCallbackPotential > 0) {
+            conditions.push("COALESCE(callback_potential, 0) < ?");
+            params.push(minCallbackPotential);
+        }
+
+        const candidateIds = this.db.prepare(
+            `SELECT t.id FROM topics t
+             INNER JOIN topics_vec tv ON tv.topic_id = t.id
+             WHERE ${conditions.join(" AND ")}`
+        ).all(...params) as Array<{ id: string }>;
+
+        let pruned = 0;
+        if (candidateIds.length > 0) {
+            const delVec = this.db.prepare("DELETE FROM topics_vec WHERE topic_id = ?");
+            const runBatch = this.db.transaction((ids: Array<{ id: string }>) => {
+                for (const { id } of ids) {
+                    pruned += delVec.run(id).changes;
+                }
+            });
+            runBatch(candidateIds);
+        }
+
+        const remainingRow = this.db.prepare("SELECT COUNT(*) AS cnt FROM topics_vec").get() as { cnt?: number } | undefined;
+        const remaining = Number(remainingRow?.cnt ?? 0);
+        log.info("pruneTopicVectors 完成", { retentionDays, keepEngaged, minCallbackPotential, pruned, remaining });
+        return { pruned, remaining };
     }
 
     appendSessionDigest(entry: Omit<SessionDigestEntry, "id" | "createdAt"> & { id?: string; createdAt?: string; embedding?: Float32Array }): SessionDigestEntry {
@@ -1932,14 +2100,14 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             try {
                 const [queryVec] = await embed([query], this.embeddingConfig);
                 if (queryVec) {
-                    // 向量搜索 topics
-                    const vecTopics = this.vectorSearchTopics(queryVec, maxResults, chatIdFilter);
+                    // 异步向量搜索 topics（在 worker 线程执行，避免冷读阻塞主线程）
+                    const vecTopics = await this.vectorSearchTopicsAsync(queryVec, maxResults, chatIdFilter);
                     for (const t of vecTopics) {
                         if (!topicMap.has(t.id)) topicMap.set(t.id, t);
                     }
 
-                    // 向量搜索 facts
-                    const vecFacts = this.vectorSearchFacts(queryVec, maxResults, options?.categories);
+                    // 异步向量搜索 facts
+                    const vecFacts = await this.vectorSearchFactsAsync(queryVec, maxResults, options?.categories);
                     for (const f of vecFacts) {
                         if (!factMap.has(f.id)) factMap.set(f.id, {
                             content: f.content, category: f.category,
@@ -1958,7 +2126,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         // FTS5 topics
         try {
             let topicQuery = `
-                SELECT t.* FROM topics t
+                SELECT ${TOPIC_COLUMNS_NO_EMBEDDING_T} FROM topics t
                 INNER JOIN topics_fts fts ON t.rowid = fts.rowid
                 WHERE topics_fts MATCH ?
             `;
@@ -1983,7 +2151,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         // LIKE fallback topics
         if (topicMap.size === 0) {
             try {
-                let likeQuery = "SELECT * FROM topics WHERE (label LIKE ? OR summary LIKE ? OR keywords LIKE ?)";
+                let likeQuery = `SELECT ${TOPIC_COLUMNS_NO_EMBEDDING} FROM topics WHERE (label LIKE ? OR summary LIKE ? OR keywords LIKE ?)`;
                 const likePattern = `%${query}%`;
                 const params: unknown[] = [likePattern, likePattern, likePattern];
                 if (chatIdFilter) { likeQuery += " AND chat_id = ?"; params.push(chatIdFilter); }
@@ -2005,7 +2173,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         // FTS5 facts
         try {
             let factQuery = `
-                SELECT cf.* FROM core_facts cf
+                SELECT ${FACT_COLUMNS_NO_EMBEDDING_CF} FROM core_facts cf
                 INNER JOIN core_facts_fts fts ON cf.rowid = fts.rowid
                 WHERE core_facts_fts MATCH ?
                 AND (cf.expires_at IS NULL OR cf.expires_at > datetime('now'))
@@ -2038,7 +2206,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         if (factMap.size === 0) {
             try {
                 const likePattern = `%${query}%`;
-                let likeQuery = "SELECT * FROM core_facts WHERE (content LIKE ? OR subject LIKE ?) AND (expires_at IS NULL OR expires_at > datetime('now'))";
+                let likeQuery = `SELECT ${FACT_COLUMNS_NO_EMBEDDING} FROM core_facts WHERE (content LIKE ? OR subject LIKE ?) AND (expires_at IS NULL OR expires_at > datetime('now'))`;
                 const params: unknown[] = [likePattern, likePattern];
                 if (options?.categories?.length) {
                     likeQuery += ` AND category IN (${options.categories.map(() => "?").join(", ")})`;
@@ -2229,13 +2397,13 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         // ─── Step 2: 定位 topics（向量搜索 + LIKE fallback） ───
         let topicRows: Record<string, unknown>[] = [];
 
-        // 机会 1：向量搜索
+        // 机会 1：异步向量搜索（worker 线程执行，避免阻塞主线程）
         if (this.embeddingConfig) {
             try {
                 const intentText = keywords.join(" ");
                 const [queryVec] = await embed([intentText], this.embeddingConfig);
                 if (queryVec) {
-                    const vecTopics = this.vectorSearchTopics(queryVec, maxSegments, parsedHints.chatId);
+                    const vecTopics = await this.vectorSearchTopicsAsync(queryVec, maxSegments, parsedHints.chatId);
                     // 转为原始 row 兼容后续逻辑
                     if (vecTopics.length > 0) {
                         topicRows = vecTopics.map(t => ({
@@ -2275,7 +2443,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
 
             try {
                 topicRows = this.db.prepare(
-                    `SELECT * FROM topics ${whereClause} ORDER BY started_at DESC LIMIT ?`
+                    `SELECT ${TOPIC_COLUMNS_NO_EMBEDDING} FROM topics ${whereClause} ORDER BY started_at DESC LIMIT ?`
                 ).all(...params) as Record<string, unknown>[];
             } catch (err) {
                 log.debug("browseHistory: LIKE 搜索失败", { error: String(err) });
@@ -2407,7 +2575,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
 
     getTopicsSince(chatId: string, since: string): TopicNode[] {
         const rows = this.db.prepare(
-            "SELECT * FROM topics WHERE chat_id = ? AND started_at >= ? ORDER BY started_at ASC"
+            `SELECT ${TOPIC_COLUMNS_NO_EMBEDDING} FROM topics WHERE chat_id = ? AND started_at >= ? ORDER BY started_at ASC`
         ).all(chatId, since) as Record<string, unknown>[];
         log.debug("getTopicsSince", { chatId, since, count: rows.length });
         return rows.map(r => this.rowToTopicNode(r));
@@ -2418,7 +2586,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             return [];
         }
         const rows = this.db.prepare(
-            "SELECT * FROM topics WHERE chat_id = ? ORDER BY started_at DESC LIMIT ?"
+            `SELECT ${TOPIC_COLUMNS_NO_EMBEDDING} FROM topics WHERE chat_id = ? ORDER BY started_at DESC LIMIT ?`
         ).all(chatId, limit) as Record<string, unknown>[];
         log.debug("getRecentTopics", { chatId, limit, count: rows.length });
         // 返回按时间正序（旧→新），与 getTopicsSince 行为一致
@@ -2426,7 +2594,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
     }
 
     getTopicById(topicId: string): TopicNode | null {
-        const row = this.db.prepare("SELECT * FROM topics WHERE id = ? LIMIT 1").get(topicId) as Record<string, unknown> | undefined;
+        const row = this.db.prepare(`SELECT ${TOPIC_COLUMNS_NO_EMBEDDING} FROM topics WHERE id = ? LIMIT 1`).get(topicId) as Record<string, unknown> | undefined;
         return row ? this.rowToTopicNode(row) : null;
     }
 
@@ -2614,6 +2782,20 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         return Number(row?.cnt ?? 0);
     }
 
+    /** 一次性按会话聚合尚未放行的访问控制积压消息数量（命中部分索引 idx_msglog_ac_pending） */
+    countAllPendingAccessControlMessages(): Map<string, number> {
+        const rows = this.db.prepare(
+            `SELECT chat_id, COUNT(*) AS cnt FROM message_log
+             WHERE access_control_blocked = 1 AND access_control_released = 0
+             GROUP BY chat_id`
+        ).all() as Array<{ chat_id: string; cnt: number }>;
+        const map = new Map<string, number>();
+        for (const row of rows) {
+            map.set(String(row.chat_id), Number(row.cnt ?? 0));
+        }
+        return map;
+    }
+
     markAccessControlMessagesReleased(chatId: string): number {
         const result = this.db.prepare(
             `UPDATE message_log SET access_control_released = 1
@@ -2644,18 +2826,26 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         return { messageId: String(row.message_id), timestamp: String(row.timestamp ?? "") };
     }
 
-    /** 本地 message_log 中出现过的会话（可按平台前缀过滤），用于决定补抓范围 */
-    listKnownChatIds(platformPrefix?: string): string[] {
+    /** 本地 message_log 中出现过的会话及最新消息时间（可按平台前缀过滤） */
+    listKnownChatActivity(platformPrefix?: string): Array<{ chatId: string; lastMessageAt: string }> {
         const rows = platformPrefix
             ? this.db.prepare(
                 `SELECT chat_id, MAX(timestamp) AS last_ts FROM message_log
                  WHERE chat_id LIKE ? GROUP BY chat_id ORDER BY last_ts DESC`
-            ).all(`${platformPrefix}:%`) as Record<string, unknown>[]
+            ).all(`${platformPrefix}:%`) as Array<{ chat_id: string; last_ts: string | null }>
             : this.db.prepare(
                 `SELECT chat_id, MAX(timestamp) AS last_ts FROM message_log
                  GROUP BY chat_id ORDER BY last_ts DESC`
-            ).all() as Record<string, unknown>[];
-        return rows.map((row) => String(row.chat_id));
+            ).all() as Array<{ chat_id: string; last_ts: string | null }>;
+        return rows.map((row) => ({
+            chatId: String(row.chat_id),
+            lastMessageAt: String(row.last_ts ?? ""),
+        }));
+    }
+
+    /** 本地 message_log 中出现过的会话（可按平台前缀过滤），用于决定补抓范围 */
+    listKnownChatIds(platformPrefix?: string): string[] {
+        return this.listKnownChatActivity(platformPrefix).map((item) => item.chatId);
     }
 
     searchFacts(query: string, options: {
@@ -2779,7 +2969,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         }
 
         const sql = [
-            "SELECT t.*",
+            `SELECT ${TOPIC_COLUMNS_NO_EMBEDDING_T}`,
             "FROM topics t",
             `WHERE ${whereClauses.join(" AND ")}`,
             "ORDER BY t.started_at DESC",
@@ -3501,7 +3691,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         const offset = options?.offset ?? 0;
 
         let countSql = "SELECT COUNT(*) as cnt FROM core_facts WHERE 1=1";
-        let querySql = "SELECT * FROM core_facts WHERE 1=1";
+        let querySql = `SELECT id, subject, content, category, confidence, source, source_chat_id, source_chat_title, source_topic_id, source_topic_label, source_message_ids, source_interaction_ids, observed_at, visibility, sensitivity, created_at, updated_at, expires_at FROM core_facts WHERE 1=1`;
         const params: unknown[] = [];
 
         if (options?.subject) {
@@ -3850,6 +4040,8 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
     // ─── 生命周期 ───
 
     close(): void {
+        this.vectorWorker?.close();
+        this.vectorWorker = null;
         this.db.close();
         log.info("Memory V2 SQLite 已关闭");
     }

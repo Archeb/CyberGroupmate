@@ -28,7 +28,9 @@
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     await refreshStatus(chatId);
     // 开启轮询刷新 status
-    pollTimer = setInterval(() => refreshStatus(chatId), 5000);
+    pollTimer = setInterval(() => {
+      if (!document.hidden) refreshStatus(chatId);
+    }, 5000);
   }
 
   async function refreshStatus(chatId) {
