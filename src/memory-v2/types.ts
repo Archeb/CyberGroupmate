@@ -765,11 +765,17 @@ export interface IMemoryStoreV2 {
     /** 按 chat 聚合近期 DIRECT_ADDRESS 类互动次数 */
     countInteractionsPerChat(days?: number): Map<string, { interactionCount: number; activeDays: number; lastInteractionAt: string | null }>;
 
-    /** 向量搜索 topics（纯 JS 余弦相似度） */
+    /** 向量搜索 topics（同步） */
     vectorSearchTopics(queryEmbedding: Float32Array, limit?: number, chatId?: string): Array<TopicNode & { similarity: number }>;
 
-    /** 向量搜索 core_facts（纯 JS 余弦相似度）。返回 visibility/sourceChatId 供 chokepoint scrub。 */
+    /** 向量搜索 topics（异步，优先在 worker 线程执行，避免阻塞主线程事件循环） */
+    vectorSearchTopicsAsync?(queryEmbedding: Float32Array, limit?: number, chatId?: string): Promise<Array<TopicNode & { similarity: number }>>;
+
+    /** 向量搜索 core_facts（同步）。返回 visibility/sourceChatId 供 chokepoint scrub。 */
     vectorSearchFacts(queryEmbedding: Float32Array, limit?: number, categories?: FactCategory[]): Array<{ id: string; content: string; category: FactCategory; subject: string; confidence: number; similarity: number; visibility?: "private" | "contextual" | "public"; sourceChatId?: string | null }>;
+
+    /** 向量搜索 core_facts（异步，优先在 worker 线程执行，避免阻塞主线程事件循环） */
+    vectorSearchFactsAsync?(queryEmbedding: Float32Array, limit?: number, categories?: FactCategory[]): Promise<Array<{ id: string; content: string; category: FactCategory; subject: string; confidence: number; similarity: number; visibility?: "private" | "contextual" | "public"; sourceChatId?: string | null }>>;
 
     /** 写入一条永久 session digest / agent consciousness memory */
     appendSessionDigest(entry: Omit<SessionDigestEntry, "id" | "createdAt"> & { id?: string; createdAt?: string; embedding?: Float32Array }): SessionDigestEntry;
@@ -828,6 +834,9 @@ export interface IMemoryStoreV2 {
     /** 尚未放行的访问控制积压消息数量 */
     countPendingAccessControlMessages(chatId: string): number;
 
+    /** 一次性按会话聚合所有尚未放行的访问控制积压消息数量 */
+    countAllPendingAccessControlMessages?(): Map<string, number>;
+
     /** 将会话的访问控制积压消息标记为已放行，返回更新行数 */
     markAccessControlMessagesReleased(chatId: string): number;
 
@@ -836,6 +845,16 @@ export interface IMemoryStoreV2 {
 
     /** message_log 中出现过的会话（可按平台前缀过滤） */
     listKnownChatIds(platformPrefix?: string): string[];
+
+    /** message_log 中出现过的会话及最新消息时间（可按平台前缀过滤） */
+    listKnownChatActivity?(platformPrefix?: string): Array<{ chatId: string; lastMessageAt: string }>;
+
+    /** 裁剪过期的冷话题向量（仅删除 topics_vec 索引，保留 topics 主表与 FTS5） */
+    pruneTopicVectors?(options?: {
+        retentionDays?: number;
+        keepEngaged?: boolean;
+        minCallbackPotential?: number;
+    }): { pruned: number; remaining: number };
 
     /** 获取已缓存的 sticker 描述（只读，用于上下文富化；enabled 表示是否在发送允许列表中） */
     getStickerDescription(uniqueFileId: string, contentHash?: string): { description: string; emoji?: string; emojis?: string[]; enabled: boolean } | null;
