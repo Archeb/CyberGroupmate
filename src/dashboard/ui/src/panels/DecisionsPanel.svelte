@@ -18,7 +18,9 @@
   function startPolling() {
     refresh();
     if (!pollTimer) {
-      pollTimer = setInterval(refresh, 5000);
+      pollTimer = setInterval(() => {
+        if (!document.hidden) refresh();
+      }, 5000);
     }
   }
 

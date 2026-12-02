@@ -174,7 +174,9 @@
 
   onMount(() => {
     fetchMuteStatus();
-    const interval = setInterval(fetchMuteStatus, 15000);
+    const interval = setInterval(() => {
+      if (!document.hidden) fetchMuteStatus();
+    }, 15000);
     return () => clearInterval(interval);
   });
 

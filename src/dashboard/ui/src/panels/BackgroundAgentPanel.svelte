@@ -489,7 +489,9 @@
 
   onMount(() => {
     refresh();
-    const timer = setInterval(refresh, POLL_INTERVAL);
+    const timer = setInterval(() => {
+      if (!document.hidden) refresh();
+    }, POLL_INTERVAL);
     return () => clearInterval(timer);
   });
 </script>

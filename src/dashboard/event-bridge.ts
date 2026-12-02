@@ -466,17 +466,41 @@ export class EventBridge {
         }
     }
 
+    private readonly snapshotCacheTtlMs = 2000;
+    private cachedSnapshot: { data: Record<string, unknown>; expiresAt: number } | null = null;
+
     buildSnapshot(): Record<string, unknown> {
+        const nowMs = Date.now();
+        if (this.cachedSnapshot && nowMs < this.cachedSnapshot.expiresAt) {
+            return this.cachedSnapshot.data;
+        }
+
         const { subagentManager, accumulator, q5, mainLoop, globalState, sandboxPool } = this.deps;
         const chatFilter = loadConfig().chatFilter;
+
+        // 一次性聚合全部待放行访问控制计数与会话最后活跃时间，避免每个会话逐次查库
+        const pendingCounts = this.deps.memory.countAllPendingAccessControlMessages?.() ?? null;
+        const knownActivity = this.deps.memory.listKnownChatActivity?.()
+            ?? this.deps.memory.listKnownChatIds().map((chatId) => ({ chatId, lastMessageAt: "" }));
+        const lastMessageByChat = new Map<string, string>();
+        for (const item of knownActivity) {
+            lastMessageByChat.set(item.chatId, item.lastMessageAt);
+        }
+        const getPendingCount = (chatId: string): number =>
+            pendingCounts ? (pendingCounts.get(chatId) ?? 0) : this.deps.memory.countPendingAccessControlMessages(chatId);
+        const getLastMessageAt = (chatId: string): string => {
+            const cached = lastMessageByChat.get(chatId);
+            if (cached !== undefined) return cached;
+            return this.deps.memory.getRecentMessages(chatId, 1)[0]?.timestamp ?? "";
+        };
 
         // 群组概览
         const groups: Record<string, unknown>[] = [];
         const includedChatIds = new Set<string>();
         for (const sub of subagentManager.getAllSubagents()) {
             const gm = this.deps.memory.getGroupModel(getGroupModelKey(sub.chatId));
-            const lastMessageAt = this.deps.memory.getRecentMessages(sub.chatId, 1)[0]?.timestamp ?? "";
-            const pendingBlockedMessages = this.deps.memory.countPendingAccessControlMessages(sub.chatId);
+            const lastMessageAt = getLastMessageAt(sub.chatId);
+            const pendingBlockedMessages = getPendingCount(sub.chatId);
             groups.push({
                 chatId: sub.chatId,
                 chatTitle: gm?.chatTitle || "",
@@ -501,11 +525,11 @@ export class EventBridge {
         }
 
         // 被访问控制拦截的会话不会创建 Subagent，但仍需在 Dashboard 重连/重启后出现。
-        for (const chatId of this.deps.memory.listKnownChatIds()) {
+        for (const { chatId } of knownActivity) {
             if (includedChatIds.has(chatId)) continue;
             const gm = this.deps.memory.getGroupModel(getGroupModelKey(chatId));
-            const lastMessageAt = this.deps.memory.getRecentMessages(chatId, 1)[0]?.timestamp ?? "";
-            const pendingBlockedMessages = this.deps.memory.countPendingAccessControlMessages(chatId);
+            const lastMessageAt = getLastMessageAt(chatId);
+            const pendingBlockedMessages = getPendingCount(chatId);
             groups.push({
                 chatId,
                 chatTitle: gm?.chatTitle || "",
@@ -538,7 +562,7 @@ export class EventBridge {
         const metaCodeAct = getMetaCodeActState();
         const metaHistoryStatus = getMetaHistoryWindowStatus(globalState.getMetaSessionHistory());
 
-        return {
+        const snapshot: Record<string, unknown> = {
             groups,
             metaCodeAct: {
                 chatId: metaCodeAct.chatId,
@@ -559,5 +583,7 @@ export class EventBridge {
             },
             tokenPricing: this.deps.tokenStats.getPricing() ?? {},
         };
+        this.cachedSnapshot = { data: snapshot, expiresAt: nowMs + this.snapshotCacheTtlMs };
+        return snapshot;
     }
 }

@@ -61,7 +61,9 @@
     if (sessionEl && shouldFollow) scrollToBottom(sessionEl);
 
     if (data.isProcessing && !pollTimer) {
-      pollTimer = setInterval(() => refreshSession(chatId), 5000);
+      pollTimer = setInterval(() => {
+        if (!document.hidden) refreshSession(chatId);
+      }, 5000);
     } else if (!data.isProcessing && pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
