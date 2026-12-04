@@ -78,6 +78,16 @@ const FACT_COLUMNS_NO_EMBEDDING_CF =
     "cf.id, cf.content, cf.category, cf.subject, cf.confidence, cf.visibility, cf.source_chat_id";
 
 const VECTOR_SLOW_QUERY_WARN_MS = 1000;
+const SYNC_SLOW_QUERY_WARN_MS = 500;
+const TOPIC_LIKE_FALLBACK_SCAN_LIMIT = 2000;
+
+/** 从复合 ID 提取平台前缀（如 "telegram:-1001" → "telegram"），无前缀返回 null */
+function extractPlatformPrefix(id: string | null | undefined): string | null {
+    if (!id) return null;
+    const idx = id.indexOf(":");
+    if (idx <= 0) return null;
+    return id.slice(0, idx).toLowerCase();
+}
 
 // ─── JSON 工具函数 ───
 
@@ -401,6 +411,19 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             );
             CREATE INDEX IF NOT EXISTS idx_topics_chat_date ON topics(chat_id, started_at);
             CREATE INDEX IF NOT EXISTS idx_topics_pipeline_id ON topics(pipeline_topic_id);
+            CREATE INDEX IF NOT EXISTS idx_topics_started_at ON topics(started_at DESC);
+
+            -- 话题参与者规范化索引表（替代 topics.participants JSON 列 LIKE 全行扫描）
+            CREATE TABLE IF NOT EXISTS topic_participants (
+                topic_id TEXT NOT NULL,
+                chat_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, topic_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_tp_user_chat_time ON topic_participants(user_id, chat_id, started_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_tp_user_time ON topic_participants(user_id, started_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_tp_topic_id ON topic_participants(topic_id);
 
             -- 个体身份（全局，跨群）
             CREATE TABLE IF NOT EXISTS person_identities (
@@ -713,6 +736,113 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
                   AND person_group_profiles.message_count > 0
               )
         `);
+
+        // 首次启用 topic_participants 索引表时，从存量 topics 一次性流式回填
+        this.backfillTopicParticipantsIfNeeded();
+    }
+
+    /** 记录超过阈值的同步 SQLite 慢查询，便于线上排查事件循环阻塞 */
+    private warnIfSlow(op: string, startedAt: number, meta?: Record<string, unknown>): void {
+        const durationMs = Date.now() - startedAt;
+        if (durationMs >= SYNC_SLOW_QUERY_WARN_MS) {
+            log.warn("SQLite 同步慢查询", { op, durationMs, ...meta });
+        }
+    }
+
+    /** 存量回填 topic_participants（仅当索引表为空且 topics 已有参与者数据时执行一次） */
+    private backfillTopicParticipantsIfNeeded(): void {
+        try {
+            const hasIndexed = this.db.prepare("SELECT 1 FROM topic_participants LIMIT 1").get();
+            if (hasIndexed) return;
+
+            const hasSource = this.db.prepare(
+                "SELECT 1 FROM topics WHERE participants IS NOT NULL AND participants != '[]' AND participants != '' LIMIT 1"
+            ).get();
+            if (!hasSource) return;
+
+            const startedAt = Date.now();
+            const batchStmt = this.db.prepare(
+                `SELECT rowid, id, chat_id, participants, started_at
+                 FROM topics
+                 WHERE rowid > ?
+                   AND participants IS NOT NULL
+                   AND participants != '[]'
+                   AND participants != ''
+                 ORDER BY rowid ASC
+                 LIMIT 5000`
+            );
+            const insertStmt = this.db.prepare(
+                "INSERT OR IGNORE INTO topic_participants (topic_id, chat_id, user_id, started_at) VALUES (?, ?, ?, ?)"
+            );
+
+            let topicsScanned = 0;
+            let pairsInserted = 0;
+            let lastRowid = 0;
+            const insertBatch = this.db.transaction(
+                (rows: Array<{ rowid: number; id: string; chat_id: string; participants: string; started_at: string }>) => {
+                    for (const row of rows) {
+                        topicsScanned++;
+                        const participants = fromJSON<unknown[]>(row.participants, []);
+                        for (const uid of participants) {
+                            if (typeof uid === "string" && uid.trim()) {
+                                insertStmt.run(row.id, row.chat_id, uid.trim(), row.started_at);
+                                pairsInserted++;
+                            }
+                        }
+                    }
+                }
+            );
+
+            for (;;) {
+                const rows = batchStmt.all(lastRowid) as Array<{
+                    rowid: number;
+                    id: string;
+                    chat_id: string;
+                    participants: string;
+                    started_at: string;
+                }>;
+                if (rows.length === 0) break;
+                insertBatch(rows);
+                lastRowid = rows[rows.length - 1].rowid;
+            }
+            log.info("topic_participants 存量回填完成", {
+                topicsScanned,
+                pairsInserted,
+                durationMs: Date.now() - startedAt,
+            });
+        } catch (err) {
+            log.warn("backfillTopicParticipantsIfNeeded 失败", { error: String(err) });
+        }
+    }
+
+    /** 同步单个 topic 在 topic_participants 索引表中的记录 */
+    private syncTopicParticipants(topicId: string): void {
+        try {
+            const row = this.db.prepare(
+                "SELECT chat_id, participants, started_at FROM topics WHERE id = ?"
+            ).get(topicId) as { chat_id: string; participants: string; started_at: string } | undefined;
+            if (!row) return;
+
+            const participants = fromJSON<unknown[]>(row.participants, []);
+            const uniqueUsers = new Set<string>();
+            for (const uid of participants) {
+                if (typeof uid === "string" && uid.trim()) {
+                    uniqueUsers.add(uid.trim());
+                }
+            }
+
+            this.db.prepare("DELETE FROM topic_participants WHERE topic_id = ?").run(topicId);
+            if (uniqueUsers.size > 0) {
+                const insertStmt = this.db.prepare(
+                    "INSERT OR IGNORE INTO topic_participants (topic_id, chat_id, user_id, started_at) VALUES (?, ?, ?, ?)"
+                );
+                for (const uid of uniqueUsers) {
+                    insertStmt.run(topicId, row.chat_id, uid, row.started_at);
+                }
+            }
+        } catch (err) {
+            log.warn("syncTopicParticipants 失败", { topicId, error: String(err) });
+        }
     }
 
     // ─── 写入方法 ───
@@ -752,8 +882,15 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
                 const { sql, params } = builder.build();
                 this.db.prepare(sql).run(...params);
 
-                // 同步更新 FTS5
-                this.syncTopicFTS(existing.id);
+                // 仅在文本检索列变更时同步 FTS5，避免纯 embedding/association 更新带来无效写放大
+                if (data.label !== undefined || data.summary !== undefined || data.keywords !== undefined) {
+                    this.syncTopicFTS(existing.id);
+                }
+
+                // 仅在参与者或索引键变更时同步 topic_participants
+                if (data.participants !== undefined || data.chatId !== undefined || data.startedAt !== undefined) {
+                    this.syncTopicParticipants(existing.id);
+                }
 
                 // 同步 vec0 索引
                 if (data.embedding !== undefined) {
@@ -801,8 +938,9 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
                 ts,
             );
 
-            // 插入 FTS5
+            // 插入 FTS5 与参与者索引表
             this.syncTopicFTS(id);
+            this.syncTopicParticipants(id);
 
             // 同步 vec0 索引
             if (data.embedding) {
@@ -846,7 +984,12 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             const { sql, params } = builder.build();
             this.db.prepare(sql).run(...params);
 
-            this.syncTopicFTS(id);
+            if (data.label !== undefined || data.summary !== undefined || data.keywords !== undefined) {
+                this.syncTopicFTS(id);
+            }
+            if (data.participants !== undefined || data.chatId !== undefined || data.startedAt !== undefined) {
+                this.syncTopicParticipants(id);
+            }
 
             if (data.embedding !== undefined) {
                 const chatIdForVec = data.chatId ?? (this.db.prepare(
@@ -2148,25 +2291,46 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             log.debug("recall: FTS5 topics 失败", { error: String(err) });
         }
 
-        // LIKE fallback topics
+        // LIKE fallback topics（限制仅扫描最新 TOPIC_LIKE_FALLBACK_SCAN_LIMIT 条，避免冷库无界全表扫描）
         if (topicMap.size === 0) {
+            const likeStartedAt = Date.now();
             try {
-                let likeQuery = `SELECT ${TOPIC_COLUMNS_NO_EMBEDDING} FROM topics WHERE (label LIKE ? OR summary LIKE ? OR keywords LIKE ?)`;
                 const likePattern = `%${query}%`;
-                const params: unknown[] = [likePattern, likePattern, likePattern];
-                if (chatIdFilter) { likeQuery += " AND chat_id = ?"; params.push(chatIdFilter); }
+                const innerConditions: string[] = [];
+                const innerParams: unknown[] = [];
+                if (chatIdFilter) { innerConditions.push("chat_id = ?"); innerParams.push(chatIdFilter); }
                 if (daysBack) {
-                    likeQuery += " AND started_at >= ?";
-                    params.push(new Date(Date.now() - daysBack * 86400000).toISOString());
+                    innerConditions.push("started_at >= ?");
+                    innerParams.push(new Date(Date.now() - daysBack * 86400000).toISOString());
                 }
-                likeQuery += " LIMIT ?";
-                params.push(maxResults);
-
-                const rows = this.db.prepare(likeQuery).all(...params) as Record<string, unknown>[];
+                const innerWhere = innerConditions.length ? `WHERE ${innerConditions.join(" AND ")}` : "";
+                const likeQuery = `
+                    SELECT ${TOPIC_COLUMNS_NO_EMBEDDING} FROM (
+                        SELECT ${TOPIC_COLUMNS_NO_EMBEDDING} FROM topics
+                        ${innerWhere}
+                        ORDER BY started_at DESC
+                        LIMIT ?
+                    )
+                    WHERE (label LIKE ? OR summary LIKE ? OR keywords LIKE ?)
+                    LIMIT ?
+                `;
+                const rows = this.db.prepare(likeQuery).all(
+                    ...innerParams,
+                    TOPIC_LIKE_FALLBACK_SCAN_LIMIT,
+                    likePattern,
+                    likePattern,
+                    likePattern,
+                    maxResults,
+                ) as Record<string, unknown>[];
                 for (const row of rows) {
                     const t = this.rowToTopicNode(row);
                     if (!topicMap.has(t.id)) topicMap.set(t.id, t);
                 }
+                this.warnIfSlow("recall.topicsLikeFallback", likeStartedAt, {
+                    chatId: chatIdFilter ?? "global",
+                    queryLen: query.length,
+                    returned: rows.length,
+                });
             } catch { /* LIKE fallback */ }
         }
 
@@ -2422,29 +2586,48 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             }
         }
 
-        // 机会 2：LIKE fallback
+        // 机会 2：LIKE fallback（限制仅扫描最新 TOPIC_LIKE_FALLBACK_SCAN_LIMIT 条，避免无界全表扫描）
         if (topicRows.length === 0) {
+            const likeStartedAt = Date.now();
             const conditions = keywords.map(() => "(label LIKE ? OR keywords LIKE ? OR summary LIKE ?)").join(" OR ");
-            const params: unknown[] = [];
+            const likeParams: unknown[] = [];
             for (const kw of keywords) {
                 const p = `%${kw}%`;
-                params.push(p, p, p);
+                likeParams.push(p, p, p);
             }
 
-            let whereClause = `WHERE (${conditions})`;
-            if (parsedHints.chatId) { whereClause += " AND chat_id = ?"; params.push(parsedHints.chatId); }
+            const innerConditions: string[] = [];
+            const innerParams: unknown[] = [];
+            if (parsedHints.chatId) { innerConditions.push("chat_id = ?"); innerParams.push(parsedHints.chatId); }
             if (parsedHints.daysBack) {
-                whereClause += " AND started_at >= ?";
-                params.push(new Date(Date.now() - parsedHints.daysBack * 86400000).toISOString());
+                innerConditions.push("started_at >= ?");
+                innerParams.push(new Date(Date.now() - parsedHints.daysBack * 86400000).toISOString());
             }
-            if (parsedHints.topicId) { whereClause += " AND id = ?"; params.push(parsedHints.topicId); }
-
-            params.push(maxSegments);
+            if (parsedHints.topicId) { innerConditions.push("id = ?"); innerParams.push(parsedHints.topicId); }
+            const innerWhere = innerConditions.length ? `WHERE ${innerConditions.join(" AND ")}` : "";
 
             try {
-                topicRows = this.db.prepare(
-                    `SELECT ${TOPIC_COLUMNS_NO_EMBEDDING} FROM topics ${whereClause} ORDER BY started_at DESC LIMIT ?`
-                ).all(...params) as Record<string, unknown>[];
+                topicRows = this.db.prepare(`
+                    SELECT ${TOPIC_COLUMNS_NO_EMBEDDING} FROM (
+                        SELECT ${TOPIC_COLUMNS_NO_EMBEDDING} FROM topics
+                        ${innerWhere}
+                        ORDER BY started_at DESC
+                        LIMIT ?
+                    )
+                    WHERE (${conditions})
+                    ORDER BY started_at DESC
+                    LIMIT ?
+                `).all(
+                    ...innerParams,
+                    TOPIC_LIKE_FALLBACK_SCAN_LIMIT,
+                    ...likeParams,
+                    maxSegments,
+                ) as Record<string, unknown>[];
+                this.warnIfSlow("browseHistory.topicsLikeFallback", likeStartedAt, {
+                    chatId: parsedHints.chatId ?? "global",
+                    keywords: keywords.length,
+                    returned: topicRows.length,
+                });
             } catch (err) {
                 log.debug("browseHistory: LIKE 搜索失败", { error: String(err) });
             }
@@ -2574,9 +2757,11 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
     // ─── Reflection 查询方法 ───
 
     getTopicsSince(chatId: string, since: string): TopicNode[] {
+        const startedAt = Date.now();
         const rows = this.db.prepare(
             `SELECT ${TOPIC_COLUMNS_NO_EMBEDDING} FROM topics WHERE chat_id = ? AND started_at >= ? ORDER BY started_at ASC`
         ).all(chatId, since) as Record<string, unknown>[];
+        this.warnIfSlow("getTopicsSince", startedAt, { chatId, since, returned: rows.length });
         log.debug("getTopicsSince", { chatId, since, count: rows.length });
         return rows.map(r => this.rowToTopicNode(r));
     }
@@ -2853,6 +3038,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         categories?: FactCategory[];
         limit?: number;
     } = {}): FactSearchResult[] {
+        const startedAt = Date.now();
         const ftsQuery = buildFtsOrQuery(query);
         if (!ftsQuery) return [];
 
@@ -2883,6 +3069,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         params.push(limit);
 
         const rows = this.db.prepare(sql.join(" ")).all(...params) as Array<Record<string, unknown>>;
+        this.warnIfSlow("searchFacts", startedAt, { queryLen: query.length, returned: rows.length });
         return rows.map((row) => ({
             factId: row.id as string,
             subject: row.subject as string,
@@ -2912,75 +3099,113 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         if (!query || typeof query !== "string") {
             return [];
         }
+        const startedAt = Date.now();
         const ftsQuery = buildFtsOrQuery(query);
         const limit = Math.min(Math.max(options.limit ?? 5, 1), 30);
 
-        // ── 查询时解析人名 → userId，用于按参与者搜索 ──
+        // ── 查询时解析人名 → userId，用于按参与者索引搜索 ──
+        const chatPlatform = extractPlatformPrefix(options.chatId);
         const terms = query.split(/\s+/).map(t => t.replace(/"/g, "").trim()).filter(Boolean);
         const participantUserIds: string[] = [];
         for (const term of terms) {
             if (term.length < 2) continue;
             const matches = this.searchByAlias(term, 3);
             for (const m of matches) {
+                // 指定了带平台前缀的 chatId 时，跳过明显跨平台的 userId（例如查 telegram 群不带入 onebot userId）
+                if (chatPlatform) {
+                    const userPlatform = extractPlatformPrefix(m.userId);
+                    if (userPlatform && userPlatform !== chatPlatform) continue;
+                }
                 if (!participantUserIds.includes(m.userId)) {
                     participantUserIds.push(m.userId);
                 }
             }
         }
 
-        // ── 构建条件子句 ──
-        const whereClauses: string[] = [];
-        const params: unknown[] = [];
+        if (!ftsQuery && participantUserIds.length === 0) return [];
 
-        // 条件组合: FTS 匹配 OR 参与者匹配
-        const orConditions: string[] = [];
+        const merged = new Map<string, TopicNode>();
 
+        // ── 分支 1：FTS5 倒排索引查询（拆分 OR，避免 SQLite 放弃 FTS5 退化为全行扫描） ──
         if (ftsQuery) {
-            orConditions.push("t.rowid IN (SELECT rowid FROM topics_fts WHERE topics_fts MATCH ?)");
-            params.push(ftsQuery);
+            const ftsWhere: string[] = ["topics_fts MATCH ?"];
+            const ftsParams: unknown[] = [ftsQuery];
+            if (options.chatId) {
+                ftsWhere.push("t.chat_id = ?");
+                ftsParams.push(options.chatId);
+            }
+            if (options.after) {
+                ftsWhere.push("t.started_at >= ?");
+                ftsParams.push(options.after);
+            }
+            if (options.before) {
+                ftsWhere.push("t.started_at <= ?");
+                ftsParams.push(options.before);
+            }
+            if (options.excludeTopicIds?.length) {
+                ftsWhere.push(`t.id NOT IN (${options.excludeTopicIds.map(() => "?").join(", ")})`);
+                ftsParams.push(...options.excludeTopicIds);
+            }
+            ftsParams.push(limit);
+
+            const ftsRows = this.db.prepare(`
+                SELECT ${TOPIC_COLUMNS_NO_EMBEDDING_T}
+                FROM topics t
+                INNER JOIN topics_fts fts ON t.rowid = fts.rowid
+                WHERE ${ftsWhere.join(" AND ")}
+                ORDER BY t.started_at DESC
+                LIMIT ?
+            `).all(...ftsParams) as Array<Record<string, unknown>>;
+
+            for (const row of ftsRows) {
+                const topic = this.rowToTopicNode(row);
+                if (!merged.has(topic.id)) merged.set(topic.id, topic);
+            }
         }
 
+        // ── 分支 2：topic_participants 规范化索引表查询（替代 t.participants LIKE '%...%'） ──
         if (participantUserIds.length > 0) {
-            const likeClauses = participantUserIds.map(() => "t.participants LIKE ?");
-            orConditions.push(`(${likeClauses.join(" OR ")})`);
-            params.push(...participantUserIds.map(uid => `%${uid}%`));
+            const tpWhere: string[] = [
+                `tp.user_id IN (${participantUserIds.map(() => "?").join(", ")})`,
+            ];
+            const tpParams: unknown[] = [...participantUserIds];
+            if (options.chatId) {
+                tpWhere.push("tp.chat_id = ?");
+                tpParams.push(options.chatId);
+            }
+            if (options.after) {
+                tpWhere.push("tp.started_at >= ?");
+                tpParams.push(options.after);
+            }
+            if (options.before) {
+                tpWhere.push("tp.started_at <= ?");
+                tpParams.push(options.before);
+            }
+            if (options.excludeTopicIds?.length) {
+                tpWhere.push(`tp.topic_id NOT IN (${options.excludeTopicIds.map(() => "?").join(", ")})`);
+                tpParams.push(...options.excludeTopicIds);
+            }
+            tpParams.push(limit);
+
+            const tpRows = this.db.prepare(`
+                SELECT DISTINCT ${TOPIC_COLUMNS_NO_EMBEDDING_T}
+                FROM topic_participants tp
+                INNER JOIN topics t ON t.id = tp.topic_id
+                WHERE ${tpWhere.join(" AND ")}
+                ORDER BY tp.started_at DESC
+                LIMIT ?
+            `).all(...tpParams) as Array<Record<string, unknown>>;
+
+            for (const row of tpRows) {
+                const topic = this.rowToTopicNode(row);
+                if (!merged.has(topic.id)) merged.set(topic.id, topic);
+            }
         }
 
-        // 如果 FTS 和参与者都没有匹配条件，返回空
-        if (orConditions.length === 0) return [];
-
-        whereClauses.push(`(${orConditions.join(" OR ")})`);
-
-        if (options.chatId) {
-            whereClauses.push("t.chat_id = ?");
-            params.push(options.chatId);
-        }
-        if (options.after) {
-            whereClauses.push("t.started_at >= ?");
-            params.push(options.after);
-        }
-        if (options.before) {
-            whereClauses.push("t.started_at <= ?");
-            params.push(options.before);
-        }
-        if (options.excludeTopicIds?.length) {
-            whereClauses.push(`t.id NOT IN (${options.excludeTopicIds.map(() => "?").join(", ")})`);
-            params.push(...options.excludeTopicIds);
-        }
-
-        const sql = [
-            `SELECT ${TOPIC_COLUMNS_NO_EMBEDDING_T}`,
-            "FROM topics t",
-            `WHERE ${whereClauses.join(" AND ")}`,
-            "ORDER BY t.started_at DESC",
-            "LIMIT ?",
-        ];
-        params.push(limit);
-
-        const rows = this.db.prepare(sql.join(" ")).all(...params) as Array<Record<string, unknown>>;
-        return rows.map((row) => {
-            const topic = this.rowToTopicNode(row);
-            return {
+        const result = [...merged.values()]
+            .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+            .slice(0, limit)
+            .map((topic) => ({
                 topicId: topic.id,
                 chatId: topic.chatId,
                 label: topic.label,
@@ -2992,8 +3217,15 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
                 sentiment: topic.sentiment,
                 callbackPotential: topic.callbackPotential ?? 0,
                 associatedMemories: topic.associatedMemories ?? [],
-            };
+            }));
+
+        this.warnIfSlow("searchTopics", startedAt, {
+            chatId: options.chatId ?? "global",
+            queryLen: query.length,
+            participantCount: participantUserIds.length,
+            returned: result.length,
         });
+        return result;
     }
 
     searchMessages(query: string, options: {
@@ -3003,6 +3235,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         before?: string;
         limit?: number;
     } = {}): MessageSearchResult[] {
+        const startedAt = Date.now();
         const limit = Math.min(Math.max(options.limit ?? 20, 1), 100);
         const conditions = ["text LIKE ?"];
         const params: unknown[] = [`%${query}%`];
@@ -3033,6 +3266,14 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             LIMIT ?
         `).all(...params) as Array<Record<string, unknown>>;
 
+        this.warnIfSlow("searchMessages", startedAt, {
+            chatId: options.chatId ?? "global",
+            userId: options.userId ?? null,
+            hasWindow: !!(options.after || options.before),
+            queryLen: query.length,
+            returned: rows.length,
+        });
+
         return rows.map((row) => ({
             messageId: row.message_id as string,
             chatId: row.chat_id as string,
@@ -3055,6 +3296,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         before?: string;
         limit?: number;
     } = {}): MessageSearchResult[] {
+        const startedAt = Date.now();
         const limit = Math.min(Math.max(options.limit ?? 20, 1), 100);
         const conditions: string[] = [];
         const params: unknown[] = [];
@@ -3101,6 +3343,15 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             ORDER BY timestamp DESC
             LIMIT ?
         `).all(...params) as Array<Record<string, unknown>>;
+
+        this.warnIfSlow("queryMessages", startedAt, {
+            chatCount: chatIds.length,
+            userCount: userIds.length,
+            hasTextLike: !!textLike,
+            hasDisplayNameLike: !!displayNameLike,
+            hasWindow: !!(options.after || options.before),
+            returned: rows.length,
+        });
 
         return rows.map((row) => ({
             messageId: row.message_id as string,
@@ -3846,6 +4097,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
 
     /** 分页列出 message_log */
     listMessages(options?: { chatId?: string; userId?: string; keyword?: string; limit?: number; offset?: number }): { items: Array<Record<string, unknown>>; total: number } {
+        const startedAt = Date.now();
         const limit = options?.limit ?? 50;
         const offset = options?.offset ?? 0;
 
@@ -3872,6 +4124,12 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         const total = (this.db.prepare(countSql).get(...params) as { cnt: number }).cnt;
         querySql += " ORDER BY timestamp DESC LIMIT ? OFFSET ?";
         const rows = this.db.prepare(querySql).all(...params, limit, offset) as Record<string, unknown>[];
+
+        this.warnIfSlow("listMessages", startedAt, {
+            chatId: options?.chatId ?? "global",
+            hasKeyword: !!options?.keyword,
+            returned: rows.length,
+        });
 
         return {
             total,

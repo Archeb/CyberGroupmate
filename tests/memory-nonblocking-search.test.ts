@@ -251,3 +251,116 @@ describe("pruneTopicVectors 热冷分层裁剪", () => {
         assert.ok(ftsHit.some((t) => t.topicId === coldId), "FTS5 全文检索仍应可查到冷话题");
     });
 });
+
+describe("topic_participants 规范化索引与 searchTopics 重写", () => {
+    it("参与者查询计划应命中 idx_tp_user_chat_time 与 idx_tp_user_time，绝不扫 topics 主表", () => {
+        const rawDb = new Database(DB_PATH, { readonly: true });
+        try {
+            const chatPlan = rawDb.prepare(
+                `EXPLAIN QUERY PLAN
+                 SELECT DISTINCT t.id FROM topic_participants tp
+                 INNER JOIN topics t ON t.id = tp.topic_id
+                 WHERE tp.user_id IN (?) AND tp.chat_id = ?
+                 ORDER BY tp.started_at DESC LIMIT 12`
+            ).all("telegram:1001", "telegram:-1001") as Array<{ detail: string }>;
+            const globalPlan = rawDb.prepare(
+                `EXPLAIN QUERY PLAN
+                 SELECT DISTINCT t.id FROM topic_participants tp
+                 INNER JOIN topics t ON t.id = tp.topic_id
+                 WHERE tp.user_id IN (?)
+                 ORDER BY tp.started_at DESC LIMIT 12`
+            ).all("telegram:1001") as Array<{ detail: string }>;
+
+            assert.ok(
+                chatPlan.some((r) => r.detail.includes("idx_tp_user_chat_time")),
+                `单群查询未命中 idx_tp_user_chat_time: ${JSON.stringify(chatPlan)}`,
+            );
+            assert.ok(
+                globalPlan.some((r) => r.detail.includes("idx_tp_user_time")),
+                `全局查询未命中 idx_tp_user_time: ${JSON.stringify(globalPlan)}`,
+            );
+        } finally {
+            rawDb.close();
+        }
+    });
+
+    it("searchTopics 合并 FTS 与参与者索引，支持跨平台 userId 过滤与参与者更新同步", () => {
+        memory.upsertPersonIdentity("onebot:2751419044", { displayName: "提丰大王" });
+        memory.upsertPersonIdentity("telegram:99001", { displayName: "提丰助手" });
+
+        const tgFtsId = memory.upsertTopic("tp_tg_fts", {
+            chatId: "telegram:-100150",
+            label: "明日方舟 提丰 评测",
+            summary: "讨论 提丰 技能强度",
+            participants: ["telegram:12345"],
+            startedAt: "2026-11-01T10:00:00.000Z",
+        });
+        const tgUserId = memory.upsertTopic("tp_tg_user", {
+            chatId: "telegram:-100150",
+            label: "周末聚餐",
+            summary: "讨论周末吃火锅",
+            participants: ["telegram:99001"],
+            startedAt: "2026-11-02T10:00:00.000Z",
+        });
+        const qqUserId = memory.upsertTopic("tp_qq_user", {
+            chatId: "onebot:group:555",
+            label: "日常摸鱼",
+            summary: "群里随便聊",
+            participants: ["onebot:2751419044"],
+            startedAt: "2026-11-03T10:00:00.000Z",
+        });
+
+        // 单群查询：命中 TG 群 FTS 话题 + 同平台参与者话题，按 startedAt DESC 排序，且不混入 QQ 群
+        const tgRes = memory.searchTopics("提丰", { chatId: "telegram:-100150", limit: 10 });
+        assert.deepEqual(tgRes.map((r) => r.topicId), [tgUserId, tgFtsId]);
+
+        // 全局查询：同时命中 QQ 群参与者 + TG 群参与者 + TG 群 FTS，按时间倒序合并去重
+        const globalRes = memory.searchTopics("提丰", { limit: 10 });
+        assert.equal(globalRes[0].topicId, qqUserId);
+        assert.ok(globalRes.some((r) => r.topicId === tgUserId));
+        assert.ok(globalRes.some((r) => r.topicId === tgFtsId));
+
+        // 更新 participants 后索引同步移除旧参与者、加入新参与者
+        memory.upsertTopic("tp_tg_user", { participants: ["telegram:88888"] });
+        const afterUpdate = memory.searchTopics("提丰", { chatId: "telegram:-100150", limit: 10 });
+        assert.deepEqual(afterUpdate.map((r) => r.topicId), [tgFtsId]);
+    });
+
+    it("旧库升级首次打开时自动从 topics 存量回填 topic_participants", () => {
+        const legacyPath = `${TEST_DIR}/memory-legacy-tp-${process.pid}.db`;
+        for (const s of ["", "-wal", "-shm"]) {
+            try { rmSync(`${legacyPath}${s}`, { force: true }); } catch { }
+        }
+        try {
+            // 先创建库并写入数据，再手动清空 topic_participants 模拟升级前老库
+            const s1 = new MemoryStoreV2(legacyPath, { enableVectorWorker: false });
+            s1.upsertPersonIdentity("telegram:777", { displayName: "老库测试员" });
+            const tid = s1.upsertTopic("legacy_1", {
+                chatId: "telegram:-777",
+                label: "历史话题",
+                summary: "无关文本",
+                participants: ["telegram:777"],
+                startedAt: "2026-10-10T00:00:00.000Z",
+            });
+            s1.close();
+
+            const raw = new Database(legacyPath);
+            raw.exec("DELETE FROM topic_participants");
+            raw.close();
+
+            // 重新打开应自动回填 topic_participants
+            const s2 = new MemoryStoreV2(legacyPath, { enableVectorWorker: false });
+            try {
+                const hits = s2.searchTopics("老库测试员", { chatId: "telegram:-777" });
+                assert.equal(hits.length, 1);
+                assert.equal(hits[0].topicId, tid);
+            } finally {
+                s2.close();
+            }
+        } finally {
+            for (const s of ["", "-wal", "-shm"]) {
+                try { rmSync(`${legacyPath}${s}`, { force: true }); } catch { }
+            }
+        }
+    });
+});
