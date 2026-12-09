@@ -253,31 +253,56 @@ describe("pruneTopicVectors 热冷分层裁剪", () => {
 });
 
 describe("topic_participants 规范化索引与 searchTopics 重写", () => {
-    it("参与者查询计划应命中 idx_tp_user_chat_time 与 idx_tp_user_time，绝不扫 topics 主表", () => {
+    it("单值参与者查询与 FTS5 CROSS JOIN 均不得产生 TEMP B-TREE", () => {
         const rawDb = new Database(DB_PATH, { readonly: true });
         try {
             const chatPlan = rawDb.prepare(
                 `EXPLAIN QUERY PLAN
-                 SELECT DISTINCT t.id FROM topic_participants tp
-                 INNER JOIN topics t ON t.id = tp.topic_id
-                 WHERE tp.user_id IN (?) AND tp.chat_id = ?
-                 ORDER BY tp.started_at DESC LIMIT 12`
+                 SELECT topic_id, started_at FROM topic_participants
+                 WHERE user_id = ? AND chat_id = ?
+                 ORDER BY started_at DESC LIMIT 12`
             ).all("telegram:1001", "telegram:-1001") as Array<{ detail: string }>;
             const globalPlan = rawDb.prepare(
                 `EXPLAIN QUERY PLAN
-                 SELECT DISTINCT t.id FROM topic_participants tp
-                 INNER JOIN topics t ON t.id = tp.topic_id
-                 WHERE tp.user_id IN (?)
-                 ORDER BY tp.started_at DESC LIMIT 12`
+                 SELECT topic_id, started_at FROM topic_participants
+                 WHERE user_id = ?
+                 ORDER BY started_at DESC LIMIT 12`
             ).all("telegram:1001") as Array<{ detail: string }>;
+            const ftsPlan = rawDb.prepare(
+                `EXPLAIN QUERY PLAN
+                 SELECT t.id FROM (
+                     SELECT rowid FROM topics_fts
+                     WHERE topics_fts MATCH ?
+                     ORDER BY rowid DESC LIMIT 500
+                 ) fts
+                 CROSS JOIN topics t ON t.rowid = fts.rowid
+                 WHERE t.chat_id = ?
+                 ORDER BY fts.rowid DESC LIMIT 12`
+            ).all('"测试"', "telegram:-1001") as Array<{ detail: string }>;
 
             assert.ok(
                 chatPlan.some((r) => r.detail.includes("idx_tp_user_chat_time")),
                 `单群查询未命中 idx_tp_user_chat_time: ${JSON.stringify(chatPlan)}`,
             );
             assert.ok(
+                !chatPlan.some((r) => r.detail.includes("TEMP B-TREE")),
+                `单群参与者查询不应出现 TEMP B-TREE: ${JSON.stringify(chatPlan)}`,
+            );
+            assert.ok(
                 globalPlan.some((r) => r.detail.includes("idx_tp_user_time")),
                 `全局查询未命中 idx_tp_user_time: ${JSON.stringify(globalPlan)}`,
+            );
+            assert.ok(
+                !globalPlan.some((r) => r.detail.includes("TEMP B-TREE")),
+                `全局参与者查询不应出现 TEMP B-TREE: ${JSON.stringify(globalPlan)}`,
+            );
+            assert.ok(
+                ftsPlan.some((r) => r.detail.includes("topics_fts")),
+                `FTS5 查询未走 topics_fts 驱动: ${JSON.stringify(ftsPlan)}`,
+            );
+            assert.ok(
+                !ftsPlan.some((r) => r.detail.includes("TEMP B-TREE")),
+                `FTS5 CROSS JOIN 查询不应出现 TEMP B-TREE: ${JSON.stringify(ftsPlan)}`,
             );
         } finally {
             rawDb.close();
@@ -362,5 +387,63 @@ describe("topic_participants 规范化索引与 searchTopics 重写", () => {
                 try { rmSync(`${legacyPath}${s}`, { force: true }); } catch { }
             }
         }
+    });
+});
+
+describe("worker 异步消息 LIKE 搜索与 conversations.query 防全表扫", () => {
+    it("queryMessagesAsync 与 searchMessagesAsync 在 worker 线程返回准确结果", async () => {
+        memory.storeMessageBatch([
+            {
+                messageId: "wm_1",
+                chatId: "chat_wm",
+                userId: "u_wm",
+                displayName: "WorkerUser",
+                text: "深圳这周末有大型招聘会信息",
+                timestamp: "2026-12-08T08:00:00.000Z",
+            },
+            {
+                messageId: "wm_2",
+                chatId: "chat_wm",
+                userId: "u_wm",
+                displayName: "WorkerUser",
+                text: "午饭吃什么好",
+                timestamp: "2026-12-08T08:05:00.000Z",
+            },
+        ]);
+
+        const byText = await memory.searchMessagesAsync("招聘会", { chatId: "chat_wm", limit: 10 });
+        assert.equal(byText.length, 1);
+        assert.equal(byText[0].messageId, "wm_1");
+
+        const byQuery = await memory.queryMessagesAsync({ textLike: "招聘会", limit: 10 });
+        assert.equal(byQuery.length, 1);
+        assert.equal(byQuery[0].messageId, "wm_1");
+    });
+
+    it("conversations.query({ keyword }) 不应把普通关键词错当 displayNameLike 扫 message_log", async () => {
+        const { createConversationsApi } = await import("../src/meta-sandbox/meta-api/conversations.js");
+        const calls: Array<Record<string, unknown>> = [];
+        const api = createConversationsApi({
+            getRecentMessages: () => [],
+            queryMessages: () => [],
+            queryMessagesAsync: async (opts) => {
+                calls.push({ ...opts });
+                return [];
+            },
+            getRecentTopics: () => [],
+            searchTopics: () => [],
+            getGroupModel: () => null,
+            listGroupModels: () => [],
+            searchByAlias: () => [],
+            getPersonIdentity: () => null,
+            getStickerDescription: () => null,
+        });
+
+        await api.query({ keyword: "招聘会 岗位", limit: 10 });
+        assert.ok(calls.length > 0, "应调用 queryMessagesAsync");
+        assert.ok(
+            calls.every((c) => !c.displayNameLike),
+            `普通 keyword 查询不应触发 displayNameLike: ${JSON.stringify(calls)}`,
+        );
     });
 });

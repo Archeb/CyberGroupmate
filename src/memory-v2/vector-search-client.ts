@@ -209,6 +209,22 @@ export class VectorSearchWorkerClient {
         });
     }
 
+    queryMessages(options: {
+        chatIds?: string[];
+        userIds?: string[];
+        displayNameLike?: string;
+        textLike?: string;
+        after?: string;
+        before?: string;
+        limit?: number;
+        scanLimit?: number;
+    }): Promise<VectorSearchWorkerResult[]> {
+        return this.dispatch({
+            op: "queryMessages",
+            ...options,
+        });
+    }
+
     close(): void {
         if (this.closed) return;
         this.closed = true;

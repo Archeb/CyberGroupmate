@@ -80,6 +80,8 @@ const FACT_COLUMNS_NO_EMBEDDING_CF =
 const VECTOR_SLOW_QUERY_WARN_MS = 1000;
 const SYNC_SLOW_QUERY_WARN_MS = 500;
 const TOPIC_LIKE_FALLBACK_SCAN_LIMIT = 2000;
+const TOPIC_FTS_CANDIDATE_CAP = 500;
+const MESSAGE_LIKE_SCAN_LIMIT = 50000;
 
 /** 从复合 ID 提取平台前缀（如 "telegram:-1001" → "telegram"），无前缀返回 null */
 function extractPlatformPrefix(id: string | null | undefined): string | null {
@@ -3124,36 +3126,44 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
 
         if (!ftsQuery && participantUserIds.length === 0) return [];
 
+        const excludeSet = new Set(options.excludeTopicIds ?? []);
         const merged = new Map<string, TopicNode>();
 
-        // ── 分支 1：FTS5 倒排索引查询（拆分 OR，避免 SQLite 放弃 FTS5 退化为全行扫描） ──
+        // ── 分支 1：FTS5 倒排索引查询（CO-ROUTINE 强制 FTS 倒序驱动 + CROSS JOIN，零 TEMP B-TREE + 有界早停） ──
         if (ftsQuery) {
-            const ftsWhere: string[] = ["topics_fts MATCH ?"];
-            const ftsParams: unknown[] = [ftsQuery];
+            const ftsCandidateCap = Math.max(limit * 20, TOPIC_FTS_CANDIDATE_CAP);
+            const outerWhere: string[] = [];
+            const ftsParams: unknown[] = [ftsQuery, ftsCandidateCap];
             if (options.chatId) {
-                ftsWhere.push("t.chat_id = ?");
+                outerWhere.push("t.chat_id = ?");
                 ftsParams.push(options.chatId);
             }
             if (options.after) {
-                ftsWhere.push("t.started_at >= ?");
+                outerWhere.push("t.started_at >= ?");
                 ftsParams.push(options.after);
             }
             if (options.before) {
-                ftsWhere.push("t.started_at <= ?");
+                outerWhere.push("t.started_at <= ?");
                 ftsParams.push(options.before);
             }
             if (options.excludeTopicIds?.length) {
-                ftsWhere.push(`t.id NOT IN (${options.excludeTopicIds.map(() => "?").join(", ")})`);
+                outerWhere.push(`t.id NOT IN (${options.excludeTopicIds.map(() => "?").join(", ")})`);
                 ftsParams.push(...options.excludeTopicIds);
             }
             ftsParams.push(limit);
+            const whereSql = outerWhere.length > 0 ? `WHERE ${outerWhere.join(" AND ")}` : "";
 
             const ftsRows = this.db.prepare(`
                 SELECT ${TOPIC_COLUMNS_NO_EMBEDDING_T}
-                FROM topics t
-                INNER JOIN topics_fts fts ON t.rowid = fts.rowid
-                WHERE ${ftsWhere.join(" AND ")}
-                ORDER BY t.started_at DESC
+                FROM (
+                    SELECT rowid FROM topics_fts
+                    WHERE topics_fts MATCH ?
+                    ORDER BY rowid DESC
+                    LIMIT ?
+                ) fts
+                CROSS JOIN topics t ON t.rowid = fts.rowid
+                ${whereSql}
+                ORDER BY fts.rowid DESC
                 LIMIT ?
             `).all(...ftsParams) as Array<Record<string, unknown>>;
 
@@ -3163,42 +3173,61 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             }
         }
 
-        // ── 分支 2：topic_participants 规范化索引表查询（替代 t.participants LIKE '%...%'） ──
+        // ── 分支 2：topic_participants 规范化索引表查询（按单 user_id 走覆盖索引早停，消除 IN + ORDER BY TEMP B-TREE 万次回表） ──
         if (participantUserIds.length > 0) {
-            const tpWhere: string[] = [
-                `tp.user_id IN (${participantUserIds.map(() => "?").join(", ")})`,
-            ];
-            const tpParams: unknown[] = [...participantUserIds];
+            const tpConditions: string[] = ["user_id = ?"];
+            const tpFixedParams: unknown[] = [];
             if (options.chatId) {
-                tpWhere.push("tp.chat_id = ?");
-                tpParams.push(options.chatId);
+                tpConditions.push("chat_id = ?");
+                tpFixedParams.push(options.chatId);
             }
             if (options.after) {
-                tpWhere.push("tp.started_at >= ?");
-                tpParams.push(options.after);
+                tpConditions.push("started_at >= ?");
+                tpFixedParams.push(options.after);
             }
             if (options.before) {
-                tpWhere.push("tp.started_at <= ?");
-                tpParams.push(options.before);
+                tpConditions.push("started_at <= ?");
+                tpFixedParams.push(options.before);
             }
-            if (options.excludeTopicIds?.length) {
-                tpWhere.push(`tp.topic_id NOT IN (${options.excludeTopicIds.map(() => "?").join(", ")})`);
-                tpParams.push(...options.excludeTopicIds);
-            }
-            tpParams.push(limit);
-
-            const tpRows = this.db.prepare(`
-                SELECT DISTINCT ${TOPIC_COLUMNS_NO_EMBEDDING_T}
-                FROM topic_participants tp
-                INNER JOIN topics t ON t.id = tp.topic_id
-                WHERE ${tpWhere.join(" AND ")}
-                ORDER BY tp.started_at DESC
+            const perUserLimit = limit + excludeSet.size;
+            const tpStmt = this.db.prepare(`
+                SELECT topic_id, started_at
+                FROM topic_participants
+                WHERE ${tpConditions.join(" AND ")}
+                ORDER BY started_at DESC
                 LIMIT ?
-            `).all(...tpParams) as Array<Record<string, unknown>>;
+            `);
 
-            for (const row of tpRows) {
-                const topic = this.rowToTopicNode(row);
-                if (!merged.has(topic.id)) merged.set(topic.id, topic);
+            const candidateTopicStarted = new Map<string, string>();
+            for (const uid of participantUserIds) {
+                const indexRows = tpStmt.all(uid, ...tpFixedParams, perUserLimit) as Array<{
+                    topic_id: string;
+                    started_at: string;
+                }>;
+                for (const ir of indexRows) {
+                    if (excludeSet.has(ir.topic_id) || merged.has(ir.topic_id)) continue;
+                    const prev = candidateTopicStarted.get(ir.topic_id);
+                    if (!prev || ir.started_at > prev) {
+                        candidateTopicStarted.set(ir.topic_id, ir.started_at);
+                    }
+                }
+            }
+
+            // 仅对合并排序后的 Top limit 个 topic_id 回表查 topics 主表（最多 limit 次点查）
+            const topTopicIds = [...candidateTopicStarted.entries()]
+                .sort((a, b) => b[1].localeCompare(a[1]))
+                .slice(0, limit)
+                .map(([topicId]) => topicId);
+
+            if (topTopicIds.length > 0) {
+                const selectTopic = this.db.prepare(`SELECT ${TOPIC_COLUMNS_NO_EMBEDDING} FROM topics WHERE id = ?`);
+                for (const tid of topTopicIds) {
+                    const row = selectTopic.get(tid) as Record<string, unknown> | undefined;
+                    if (row) {
+                        const topic = this.rowToTopicNode(row);
+                        if (!merged.has(topic.id)) merged.set(topic.id, topic);
+                    }
+                }
             }
         }
 
@@ -3235,56 +3264,31 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
         before?: string;
         limit?: number;
     } = {}): MessageSearchResult[] {
-        const startedAt = Date.now();
-        const limit = Math.min(Math.max(options.limit ?? 20, 1), 100);
-        const conditions = ["text LIKE ?"];
-        const params: unknown[] = [`%${query}%`];
-
-        if (options.chatId) {
-            conditions.push("chat_id = ?");
-            params.push(options.chatId);
-        }
-        if (options.userId) {
-            conditions.push("user_id = ?");
-            params.push(options.userId);
-        }
-        if (options.after) {
-            conditions.push("timestamp >= ?");
-            params.push(options.after);
-        }
-        if (options.before) {
-            conditions.push("timestamp <= ?");
-            params.push(options.before);
-        }
-
-        params.push(limit);
-        const rows = this.db.prepare(`
-            SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, thread_id, root_id, timestamp, mentions
-            FROM message_log
-            WHERE ${conditions.join(" AND ")}
-            ORDER BY timestamp DESC
-            LIMIT ?
-        `).all(...params) as Array<Record<string, unknown>>;
-
-        this.warnIfSlow("searchMessages", startedAt, {
-            chatId: options.chatId ?? "global",
-            userId: options.userId ?? null,
-            hasWindow: !!(options.after || options.before),
-            queryLen: query.length,
-            returned: rows.length,
+        return this.queryMessages({
+            chatIds: options.chatId ? [options.chatId] : undefined,
+            userIds: options.userId ? [options.userId] : undefined,
+            textLike: query,
+            after: options.after,
+            before: options.before,
+            limit: options.limit,
         });
+    }
 
-        return rows.map((row) => ({
-            messageId: row.message_id as string,
-            chatId: row.chat_id as string,
-            userId: row.user_id as string,
-            displayName: (row.display_name as string) ?? "",
-            content: (row.text as string) ?? "",
-            ...this.messageThreadFields(row),
-            mentions: readMessageMentions(row.mentions),
-            replyToMessageId: (row.reply_to_message_id as string) ?? undefined,
-            timestamp: row.timestamp as string,
-        }));
+    async searchMessagesAsync(query: string, options: {
+        chatId?: string;
+        userId?: string;
+        after?: string;
+        before?: string;
+        limit?: number;
+    } = {}): Promise<MessageSearchResult[]> {
+        return this.queryMessagesAsync({
+            chatIds: options.chatId ? [options.chatId] : undefined,
+            userIds: options.userId ? [options.userId] : undefined,
+            textLike: query,
+            after: options.after,
+            before: options.before,
+            limit: options.limit,
+        });
     }
 
     queryMessages(options: {
@@ -3298,51 +3302,70 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
     } = {}): MessageSearchResult[] {
         const startedAt = Date.now();
         const limit = Math.min(Math.max(options.limit ?? 20, 1), 100);
-        const conditions: string[] = [];
-        const params: unknown[] = [];
-
         const chatIds = [...new Set((options.chatIds ?? []).map(String).filter(Boolean))];
-        if (chatIds.length > 0) {
-            conditions.push(`chat_id IN (${chatIds.map(() => "?").join(", ")})`);
-            params.push(...chatIds);
-        }
-
         const userIds = [...new Set((options.userIds ?? []).map(String).filter(Boolean))];
-        if (userIds.length > 0) {
-            conditions.push(`user_id IN (${userIds.map(() => "?").join(", ")})`);
-            params.push(...userIds);
-        }
-
         const displayNameLike = options.displayNameLike?.trim();
-        if (displayNameLike) {
-            conditions.push("display_name LIKE ?");
-            params.push(`%${displayNameLike}%`);
-        }
-
         const textLike = options.textLike?.trim();
-        if (textLike) {
-            conditions.push("text LIKE ?");
-            params.push(`%${textLike}%`);
-        }
+        const hasLike = !!(displayNameLike || textLike);
 
+        const innerConditions: string[] = [];
+        const innerParams: unknown[] = [];
+        if (chatIds.length > 0) {
+            innerConditions.push(`chat_id IN (${chatIds.map(() => "?").join(", ")})`);
+            innerParams.push(...chatIds);
+        }
+        if (userIds.length > 0) {
+            innerConditions.push(`user_id IN (${userIds.map(() => "?").join(", ")})`);
+            innerParams.push(...userIds);
+        }
         if (options.after) {
-            conditions.push("timestamp >= ?");
-            params.push(options.after);
+            innerConditions.push("timestamp >= ?");
+            innerParams.push(options.after);
         }
         if (options.before) {
-            conditions.push("timestamp <= ?");
-            params.push(options.before);
+            innerConditions.push("timestamp <= ?");
+            innerParams.push(options.before);
         }
 
-        params.push(limit);
-        const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
-        const rows = this.db.prepare(`
-            SELECT message_id, chat_id, user_id, display_name, text, reply_to_message_id, thread_id, root_id, timestamp, media_type, media_info, mentions
-            FROM message_log
-            ${where}
-            ORDER BY timestamp DESC
-            LIMIT ?
-        `).all(...params) as Array<Record<string, unknown>>;
+        const selectCols = "message_id, chat_id, user_id, display_name, text, reply_to_message_id, thread_id, root_id, timestamp, media_type, media_info, mentions";
+        let rows: Array<Record<string, unknown>>;
+        if (!hasLike) {
+            const where = innerConditions.length > 0 ? `WHERE ${innerConditions.join(" AND ")}` : "";
+            rows = this.db.prepare(`
+                SELECT ${selectCols}
+                FROM message_log
+                ${where}
+                ORDER BY timestamp DESC
+                LIMIT ?
+            `).all(...innerParams, limit) as Array<Record<string, unknown>>;
+        } else {
+            const likeConditions: string[] = [];
+            const likeParams: unknown[] = [];
+            if (displayNameLike) {
+                likeConditions.push("display_name LIKE ?");
+                likeParams.push(`%${displayNameLike}%`);
+            }
+            if (textLike) {
+                likeConditions.push("text LIKE ?");
+                likeParams.push(`%${textLike}%`);
+            }
+            const useRowidOrder = chatIds.length === 0 && userIds.length === 0 && !options.after && !options.before;
+            const innerOrder = useRowidOrder ? "ORDER BY rowid DESC" : "ORDER BY timestamp DESC";
+            const innerWhere = innerConditions.length > 0 ? `WHERE ${innerConditions.join(" AND ")}` : "";
+            rows = this.db.prepare(`
+                SELECT ${selectCols}
+                FROM (
+                    SELECT ${selectCols}
+                    FROM message_log
+                    ${innerWhere}
+                    ${innerOrder}
+                    LIMIT ?
+                )
+                WHERE ${likeConditions.join(" AND ")}
+                ORDER BY timestamp DESC
+                LIMIT ?
+            `).all(...innerParams, MESSAGE_LIKE_SCAN_LIMIT, ...likeParams, limit) as Array<Record<string, unknown>>;
+        }
 
         this.warnIfSlow("queryMessages", startedAt, {
             chatCount: chatIds.length,
@@ -3353,7 +3376,53 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             returned: rows.length,
         });
 
-        return rows.map((row) => ({
+        return rows.map((row) => this.rowToMessageSearchResult(row));
+    }
+
+    async queryMessagesAsync(options: {
+        chatIds?: string[];
+        userIds?: string[];
+        displayNameLike?: string;
+        textLike?: string;
+        after?: string;
+        before?: string;
+        limit?: number;
+    } = {}): Promise<MessageSearchResult[]> {
+        const hasLike = !!(options.displayNameLike?.trim() || options.textLike?.trim());
+        // 纯索引消息查询（无 LIKE）仅 ~1ms，走主线程更快；带 LIKE 扫描卸载到只读 worker 线程，避免阻塞主线程
+        if (!hasLike || !this.vectorWorker) {
+            return this.queryMessages(options);
+        }
+        const startedAt = Date.now();
+        try {
+            const workerRows = await this.vectorWorker.queryMessages({
+                ...options,
+                scanLimit: MESSAGE_LIKE_SCAN_LIMIT,
+            });
+            const durationMs = Date.now() - startedAt;
+            if (durationMs >= VECTOR_SLOW_QUERY_WARN_MS) {
+                log.warn("queryMessagesAsync 慢查询", {
+                    durationMs,
+                    chatCount: options.chatIds?.length ?? 0,
+                    userCount: options.userIds?.length ?? 0,
+                    hasTextLike: !!options.textLike?.trim(),
+                    hasDisplayNameLike: !!options.displayNameLike?.trim(),
+                    hasWindow: !!(options.after || options.before),
+                    returned: workerRows.length,
+                });
+            }
+            return workerRows.map(({ row }) => this.rowToMessageSearchResult(row));
+        } catch (err) {
+            log.warn("queryMessagesAsync worker 执行失败/超时，返回空避免阻塞主线程", {
+                durationMs: Date.now() - startedAt,
+                error: String(err),
+            });
+            return [];
+        }
+    }
+
+    private rowToMessageSearchResult(row: Record<string, unknown>): MessageSearchResult {
+        return {
             messageId: row.message_id as string,
             chatId: row.chat_id as string,
             userId: row.user_id as string,
@@ -3365,7 +3434,7 @@ export class MemoryStoreV2 implements IMemoryStoreV2 {
             timestamp: row.timestamp as string,
             mediaType: (row.media_type as string) ?? undefined,
             mediaInfo: (row.media_info as string) ?? undefined,
-        }));
+        };
     }
 
     getUserProfile(userId: string, chatId?: string): UserProfileSearchResult {
