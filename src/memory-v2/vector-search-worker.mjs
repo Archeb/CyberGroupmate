@@ -290,6 +290,104 @@ function searchSessionDigests({ queryBuffer, limit = 10, similarityMetric = "cos
     return scored.slice(0, limit);
 }
 
+const MESSAGE_LOG_COLUMNS = [
+    "message_id",
+    "chat_id",
+    "user_id",
+    "display_name",
+    "text",
+    "reply_to_message_id",
+    "thread_id",
+    "root_id",
+    "timestamp",
+    "media_type",
+    "media_info",
+    "mentions",
+].join(", ");
+
+const MESSAGE_LIKE_SCAN_LIMIT = 50000;
+
+function queryMessages({
+    chatIds = [],
+    userIds = [],
+    displayNameLike,
+    textLike,
+    after,
+    before,
+    limit = 20,
+    scanLimit = MESSAGE_LIKE_SCAN_LIMIT,
+}) {
+    const boundedLimit = Math.min(Math.max(limit ?? 20, 1), 100);
+    const normChats = [...new Set((chatIds ?? []).map(String).filter(Boolean))];
+    const normUsers = [...new Set((userIds ?? []).map(String).filter(Boolean))];
+    const dn = typeof displayNameLike === "string" ? displayNameLike.trim() : "";
+    const tx = typeof textLike === "string" ? textLike.trim() : "";
+    const hasLike = !!(dn || tx);
+
+    const innerConditions = [];
+    const innerParams = [];
+    if (normChats.length > 0) {
+        innerConditions.push(`chat_id IN (${normChats.map(() => "?").join(", ")})`);
+        innerParams.push(...normChats);
+    }
+    if (normUsers.length > 0) {
+        innerConditions.push(`user_id IN (${normUsers.map(() => "?").join(", ")})`);
+        innerParams.push(...normUsers);
+    }
+    if (after) {
+        innerConditions.push("timestamp >= ?");
+        innerParams.push(after);
+    }
+    if (before) {
+        innerConditions.push("timestamp <= ?");
+        innerParams.push(before);
+    }
+
+    if (!hasLike) {
+        const where = innerConditions.length > 0 ? `WHERE ${innerConditions.join(" AND ")}` : "";
+        const rows = db.prepare(`
+            SELECT ${MESSAGE_LOG_COLUMNS}
+            FROM message_log
+            ${where}
+            ORDER BY timestamp DESC
+            LIMIT ?
+        `).all(...innerParams, boundedLimit);
+        return rows.map((row) => ({ row, similarity: 1 }));
+    }
+
+    const likeConditions = [];
+    const likeParams = [];
+    if (dn) {
+        likeConditions.push("display_name LIKE ?");
+        likeParams.push(`%${dn}%`);
+    }
+    if (tx) {
+        likeConditions.push("text LIKE ?");
+        likeParams.push(`%${tx}%`);
+    }
+
+    // 有界扫描：仅在最新 scanLimit 行候选窗口内做 LIKE，避免全库 127 万行无界扫描
+    const useRowidOrder = normChats.length === 0 && normUsers.length === 0 && !after && !before;
+    const innerOrder = useRowidOrder ? "ORDER BY rowid DESC" : "ORDER BY timestamp DESC";
+    const innerWhere = innerConditions.length > 0 ? `WHERE ${innerConditions.join(" AND ")}` : "";
+
+    const rows = db.prepare(`
+        SELECT ${MESSAGE_LOG_COLUMNS}
+        FROM (
+            SELECT ${MESSAGE_LOG_COLUMNS}
+            FROM message_log
+            ${innerWhere}
+            ${innerOrder}
+            LIMIT ?
+        )
+        WHERE ${likeConditions.join(" AND ")}
+        ORDER BY timestamp DESC
+        LIMIT ?
+    `).all(...innerParams, scanLimit, ...likeParams, boundedLimit);
+
+    return rows.map((row) => ({ row, similarity: 1 }));
+}
+
 parentPort.on("message", (msg) => {
     const { id, op } = msg;
     if (op === "close") {
@@ -306,6 +404,8 @@ parentPort.on("message", (msg) => {
             result = searchFacts(msg);
         } else if (op === "sessionDigests") {
             result = searchSessionDigests(msg);
+        } else if (op === "queryMessages") {
+            result = queryMessages(msg);
         } else {
             throw new Error(`Unknown vector worker op: ${op}`);
         }

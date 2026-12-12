@@ -958,12 +958,15 @@ export function createSandboxHostCallHandler(chatId: string, deps: CreateSandbox
             const ctx = policy();
             // R1（显式 target）：显式请求其它私密会话的消息记录 → 直接拦截返回空。
             if (options?.chatId && isExplicitReadBlocked(options.chatId, ctx)) return [];
-            const rows = memory.searchMessages(query, {
+            const searchOpts = {
                 ...options,
                 after: timestampInputToIso(options?.after) ?? undefined,
                 before: timestampInputToIso(options?.before) ?? undefined,
                 chatId: options?.chatId ?? chatId,
-            });
+            };
+            const rows = memory.searchMessagesAsync
+                ? await memory.searchMessagesAsync(query, searchOpts)
+                : memory.searchMessages(query, searchOpts);
             return scrubRowsByVisibility(rows, (r) => r.chatId, ctx, method).kept;
         }
         if (method === "memory.getUserProfile") {

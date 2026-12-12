@@ -884,8 +884,20 @@ export interface IMemoryStoreV2 {
         limit?: number;
     }): MessageSearchResult[];
 
+    /** 异步搜索聊天记录原文（优先在只读 worker 线程执行，避免大表 LIKE 阻塞主线程） */
+    searchMessagesAsync?(query: string, options?: {
+        chatId?: string;
+        userId?: string;
+        after?: string;
+        before?: string;
+        limit?: number;
+    }): Promise<MessageSearchResult[]>;
+
     /** 结构化搜索聊天记录，支持跨群、人名与正文组合过滤 */
     queryMessages(options?: MessageQueryOptions): MessageSearchResult[];
+
+    /** 异步结构化搜索聊天记录（优先在只读 worker 线程执行，避免大表 LIKE 阻塞主线程） */
+    queryMessagesAsync?(options?: MessageQueryOptions): Promise<MessageSearchResult[]>;
 
     /** 获取用户完整画像检索结果 */
     getUserProfile(userId: string, chatId?: string): UserProfileSearchResult;
