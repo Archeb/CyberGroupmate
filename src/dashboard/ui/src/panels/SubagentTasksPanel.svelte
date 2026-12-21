@@ -69,8 +69,10 @@
     return value.length > len ? `${value.slice(0, len)}...` : value;
   }
 
-  function fmt(iso) {
-    return iso ? new Date(iso).toLocaleString() : '-';
+  function fmt(value) {
+    if (!value) return '-';
+    const date = new Date(/^\d+$/.test(String(value)) ? Number(value) : value);
+    return Number.isNaN(date.getTime()) ? '-' : date.toLocaleString();
   }
 </script>
 
