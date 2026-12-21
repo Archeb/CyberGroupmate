@@ -31,7 +31,7 @@ import { ulid } from "ulid";
 import { createLogger } from "../core/logger.js";
 import { EventEmitter } from "node:events";
 import { extractApiCalls, getDocLookupMethods } from "./api-intent-extractor.js";
-import { sanitizePromptTimestamps } from "../core/timezone.js";
+import { sanitizePromptTimestamps, toIsoTimestamp } from "../core/timezone.js";
 import {
     formatMessageBody,
     formatMessageThreadTags,
@@ -125,7 +125,7 @@ export class SentMessageCollector {
             messageId: event.messageId != null ? String(event.messageId) : undefined,
             threadId: event.threadId != null ? String(event.threadId) : undefined,
             rootId: event.rootId != null ? String(event.rootId) : undefined,
-            timestamp: String(event.timestamp ?? new Date().toISOString()),
+            timestamp: toIsoTimestamp(event.timestamp),
             mediaType: mediaFields.mediaType,
             mediaInfo: mediaFields.mediaInfo,
         };

@@ -109,6 +109,14 @@ export function toUnixTimestampMs(value: string | number | Date | null | undefin
     return Number.isNaN(parsed) ? null : parsed;
 }
 
+/** Parse any timestamp input into ISO 8601; missing or unparseable values fall back to now. */
+export function toIsoTimestamp(value: unknown): string {
+    const ms = typeof value === "string" || typeof value === "number" || value instanceof Date
+        ? toUnixTimestampMs(value)
+        : null;
+    return new Date(ms ?? Date.now()).toISOString();
+}
+
 /** Format a timestamp for programmatic prompt/API fields as Unix epoch milliseconds. */
 export function formatTsForTimestamp(value: string | number | Date | null | undefined): string {
     const ts = toUnixTimestampMs(value);
