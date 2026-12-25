@@ -567,3 +567,15 @@ metrics:
 #   idle_min_interval_hours: 2  # 空闲巡视的最小间隔（小时，默认 2，设 0 关闭）；真实通知不受限
 #   extra_args:                 # 自定义启动参数（传给 harness CLI）
 #     - "--verbose"
+
+# ─── LLM 请求限速 ───
+# rate_limiting:
+#   enabled: false              # 是否启用限速
+#   max_concurrency: 0          # 全局最大并发数（0 = 不限制）
+#   requests_per_minute: 0      # 全局每分钟最大请求数 RPM（0 = 不限制）
+#   requests_per_hour: 0        # 全局每小时最大请求数 RPH（0 = 不限制）
+#   per_profile:                # 按 Profile 覆盖
+#     main:
+#       max_concurrency: 0
+#       requests_per_minute: 0
+#       requests_per_hour: 0
