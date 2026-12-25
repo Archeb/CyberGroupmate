@@ -140,7 +140,8 @@
       if (!config.recordingPipeline) config.recordingPipeline = {};
       if (!config.envVars) config.envVars = [];
       if (!config.grounding) config.grounding = { provider: 'google', apiKey: '' };
-      if (!config.rateLimiting) config.rateLimiting = { enabled: false, maxConcurrency: 0, requestsPerMinute: 0, perProfile: {} };
+      if (!config.rateLimiting) config.rateLimiting = { enabled: false, maxConcurrency: 0, requestsPerMinute: 0, requestsPerHour: 0, perProfile: {} };
+      if (config.rateLimiting.requestsPerHour == null) config.rateLimiting.requestsPerHour = 0;
       if (!config.rateLimiting.perProfile) config.rateLimiting.perProfile = {};
       // Adapter 启用状态：根据后端是否返回了有效配置来判断
       // bot 模式看 botToken，userbot 模式看 apiId + apiHash + phone
@@ -886,7 +887,8 @@
     .config-action-bar {
       flex-wrap: wrap;
     }
-    :global(.profile-card .cfg-grid-2) {
+    :global(.profile-card .cfg-grid-2),
+    :global(.profile-card .cfg-grid-3) {
       grid-template-columns: 1fr !important;
     }
     .prompt-editor-layout {

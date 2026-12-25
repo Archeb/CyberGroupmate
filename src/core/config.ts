@@ -1294,12 +1294,13 @@ function parseRateLimitingConfig(fileConfig: Record<string, unknown>): import(".
     const raw = fileConfig.rate_limiting as Record<string, unknown> | undefined;
     if (!raw || typeof raw !== "object") return undefined;
     const perProfileRaw = (raw.per_profile ?? {}) as Record<string, Record<string, unknown>>;
-    const perProfile: Record<string, { maxConcurrency?: number; requestsPerMinute?: number }> = {};
+    const perProfile: Record<string, { maxConcurrency?: number; requestsPerMinute?: number; requestsPerHour?: number }> = {};
     for (const [name, val] of Object.entries(perProfileRaw)) {
         if (typeof val === "object" && val !== null) {
             perProfile[name] = {
                 maxConcurrency: val.max_concurrency != null ? num(val.max_concurrency, 0) : undefined,
                 requestsPerMinute: val.requests_per_minute != null ? num(val.requests_per_minute, 0) : undefined,
+                requestsPerHour: val.requests_per_hour != null ? num(val.requests_per_hour, 0) : undefined,
             };
         }
     }
@@ -1307,6 +1308,7 @@ function parseRateLimitingConfig(fileConfig: Record<string, unknown>): import(".
         enabled: raw.enabled === true,
         maxConcurrency: num(raw.max_concurrency, 0),
         requestsPerMinute: num(raw.requests_per_minute, 0),
+        requestsPerHour: num(raw.requests_per_hour, 0),
         perProfile: Object.keys(perProfile).length > 0 ? perProfile : undefined,
     };
 }
@@ -1893,8 +1895,9 @@ export function serializeConfigToObject(config: AppConfig): Record<string, unkno
     if (config.rateLimiting) {
         const rl: Record<string, unknown> = {
             enabled: config.rateLimiting.enabled,
-            max_concurrency: config.rateLimiting.maxConcurrency,
-            requests_per_minute: config.rateLimiting.requestsPerMinute,
+            max_concurrency: config.rateLimiting.maxConcurrency ?? 0,
+            requests_per_minute: config.rateLimiting.requestsPerMinute ?? 0,
+            requests_per_hour: config.rateLimiting.requestsPerHour ?? 0,
         };
         if (config.rateLimiting.perProfile && Object.keys(config.rateLimiting.perProfile).length > 0) {
             const pp: Record<string, Record<string, unknown>> = {};
@@ -1902,6 +1905,7 @@ export function serializeConfigToObject(config: AppConfig): Record<string, unkno
                 pp[name] = {};
                 if (val.maxConcurrency != null) pp[name].max_concurrency = val.maxConcurrency;
                 if (val.requestsPerMinute != null) pp[name].requests_per_minute = val.requestsPerMinute;
+                if (val.requestsPerHour != null) pp[name].requests_per_hour = val.requestsPerHour;
             }
             rl.per_profile = pp;
         }
@@ -2141,6 +2145,27 @@ export function validateConfig(config: unknown): { valid: boolean; errors: strin
     if (emb) {
         if (emb.provider && emb.provider !== "openai" && emb.provider !== "local") {
             errors.push("embedding.provider 必须是 \"openai\" 或 \"local\"");
+        }
+    }
+
+    // rateLimiting
+    const rl = c.rateLimiting as Record<string, unknown> | undefined;
+    if (rl && typeof rl === "object") {
+        for (const field of ["maxConcurrency", "requestsPerMinute", "requestsPerHour"] as const) {
+            if (rl[field] != null && (typeof rl[field] !== "number" || Number.isNaN(rl[field] as number) || (rl[field] as number) < 0)) {
+                errors.push(`rateLimiting.${field} 应大于等于 0`);
+            }
+        }
+        const perProfile = rl.perProfile as Record<string, Record<string, unknown>> | undefined;
+        if (perProfile && typeof perProfile === "object") {
+            for (const [name, override] of Object.entries(perProfile)) {
+                if (!override || typeof override !== "object") continue;
+                for (const field of ["maxConcurrency", "requestsPerMinute", "requestsPerHour"] as const) {
+                    if (override[field] != null && (typeof override[field] !== "number" || Number.isNaN(override[field] as number) || (override[field] as number) < 0)) {
+                        errors.push(`rateLimiting.perProfile.${name}.${field} 应大于等于 0`);
+                    }
+                }
+            }
         }
     }
 

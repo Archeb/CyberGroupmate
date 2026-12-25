@@ -15,6 +15,7 @@
       enabled: false,
       maxConcurrency: 0,
       requestsPerMinute: 0,
+      requestsPerHour: 0,
       perProfile: {},
     };
   }
@@ -31,7 +32,7 @@
   function addProfileOverride() {
     const name = newProfileOverride.trim();
     if (!name || config.rateLimiting.perProfile[name]) return;
-    config.rateLimiting.perProfile[name] = { maxConcurrency: 0, requestsPerMinute: 0 };
+    config.rateLimiting.perProfile[name] = { maxConcurrency: 0, requestsPerMinute: 0, requestsPerHour: 0 };
     config.rateLimiting = config.rateLimiting; // trigger reactivity
     newProfileOverride = "";
   }
@@ -56,7 +57,7 @@
   <i class="fa-solid fa-gauge-high opacity-50 mr-1"></i> LLM 请求限速
 </h3>
 <p class="text-xs opacity-50 mb-3">
-  控制 LLM API 的并发数和每分钟请求数（RPM），防止超限。超限请求会排队等待。
+  控制 LLM API 的并发数、每分钟请求数（RPM）和每小时请求数（RPH），防止超限。超限请求会排队等待。
 </p>
 
 <!-- Enable toggle -->
@@ -70,7 +71,7 @@
   <div class="divider text-xs opacity-50 my-2">
     <i class="fa-solid fa-globe mr-1"></i>全局限制
   </div>
-  <div class="cfg-grid-2">
+  <div class="cfg-grid-3">
     <label class="cfg-field">
       <span class="cfg-label">最大并发数</span>
       <input
@@ -88,6 +89,17 @@
         type="number"
         class="input input-xs input-bordered w-full"
         bind:value={config.rateLimiting.requestsPerMinute}
+        min="0"
+        placeholder="0 = 不限制"
+      />
+      <span class="text-xs opacity-40">0 = 不限制</span>
+    </label>
+    <label class="cfg-field">
+      <span class="cfg-label">RPH (每小时请求数)</span>
+      <input
+        type="number"
+        class="input input-xs input-bordered w-full"
+        bind:value={config.rateLimiting.requestsPerHour}
         min="0"
         placeholder="0 = 不限制"
       />
@@ -114,7 +126,7 @@
           <i class="fa-solid fa-trash-can"></i>
         </button>
       </div>
-      <div class="cfg-grid-2">
+      <div class="cfg-grid-3">
         <label class="cfg-field">
           <span class="cfg-label">最大并发数</span>
           <input
@@ -131,6 +143,16 @@
             type="number"
             class="input input-xs input-bordered w-full"
             bind:value={override.requestsPerMinute}
+            min="0"
+            placeholder="0 = 跟随全局"
+          />
+        </label>
+        <label class="cfg-field">
+          <span class="cfg-label">RPH</span>
+          <input
+            type="number"
+            class="input input-xs input-bordered w-full"
+            bind:value={override.requestsPerHour}
             min="0"
             placeholder="0 = 跟随全局"
           />
@@ -160,7 +182,7 @@
     <div class="divider text-xs opacity-50 my-3">
       <i class="fa-solid fa-chart-bar mr-1"></i>实时状态
     </div>
-    <div class="grid grid-cols-3 gap-3 text-center">
+    <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center">
       <div class="stat-card" class:stat-active={stats.activeConcurrency > 0}>
         <div class="stat-icon"><i class="fa-solid fa-bolt"></i></div>
         <div class="stat-value">{stats.activeConcurrency}</div>
@@ -182,6 +204,14 @@
           <div class="stat-limit">/ {config.rateLimiting.requestsPerMinute}</div>
         {/if}
       </div>
+      <div class="stat-card" class:stat-active={(stats.recentRPH ?? 0) > 0}>
+        <div class="stat-icon"><i class="fa-solid fa-clock"></i></div>
+        <div class="stat-value">{stats.recentRPH ?? 0}</div>
+        <div class="stat-label">近 1h 请求</div>
+        {#if config.rateLimiting.requestsPerHour > 0}
+          <div class="stat-limit">/ {config.rateLimiting.requestsPerHour}</div>
+        {/if}
+      </div>
     </div>
     {#if Object.keys(stats.perProfile).length > 0}
       <div class="mt-2">
@@ -192,6 +222,7 @@
               <th class="text-center">并发</th>
               <th class="text-center">排队</th>
               <th class="text-center">RPM</th>
+              <th class="text-center">RPH</th>
             </tr>
           </thead>
           <tbody>
@@ -201,6 +232,7 @@
                 <td class="text-center">{ps.activeConcurrency}</td>
                 <td class="text-center">{ps.queueLength}</td>
                 <td class="text-center">{ps.recentRPM}</td>
+                <td class="text-center">{ps.recentRPH ?? 0}</td>
               </tr>
             {/each}
           </tbody>
