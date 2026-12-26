@@ -391,6 +391,18 @@ export class TelegramAdapter implements PlatformAdapter {
                 },
             });
 
+        // mtcute 有已保存的授权时直接沿用，不看本次传入的 botToken / phone：
+        // 切换 mode 后会静默登录成另一种账号，这里必须明确失败。
+        const isBot = (self as { isBot?: unknown }).isBot;
+        const expectBot = this.config.mode !== "userbot";
+        if (this.config.mode !== "bot_api" && typeof isBot === "boolean" && isBot !== expectBot) {
+            await client.destroy?.();
+            throw new Error(
+                `会话 workspace/tg-session/account 里登录的是${isBot ? "机器人" : "用户"}账号，与 telegram.mode=${this.config.mode} 不符。`
+                + "请先移走该会话文件（及同名的 -wal / -shm），再重新启动。",
+            );
+        }
+
         this.client = client;
         this.selfUser = this.normalizeUser(self);
         this.rememberPeerObject(self);

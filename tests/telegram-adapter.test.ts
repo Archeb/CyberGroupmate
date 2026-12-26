@@ -137,6 +137,34 @@ describe("TelegramAdapter", () => {
         nc.dispose();
     });
 
+    for (const [mode, isBot] of [["userbot", true], ["bot", false]] as const) {
+        it(`should fail instead of reusing the other account type's session (mode=${mode})`, async () => {
+            const nc = makeNC();
+            let destroyed = false;
+            const adapter = new TelegramAdapter(
+                makeConfig({ mode, botToken: mode === "bot" ? "bot-token" : "", phone: "+8613800000000" }),
+                nc,
+                async () => "unused",
+                () => {},
+                async () => ({
+                    async start() {
+                        return { id: 42, isBot };
+                    },
+                    onNewMessage: { add() {}, remove() {} },
+                    async destroy() {
+                        destroyed = true;
+                    },
+                }),
+            );
+
+            await assert.rejects(adapter.start(), /workspace\/tg-session\/account/);
+            assert.equal(destroyed, true);
+
+            await adapter.stop();
+            nc.dispose();
+        });
+    }
+
     it("should support userbot OTP and password prompts", async () => {
         const nc = makeNC();
         const prompts: string[] = [];
@@ -204,7 +232,7 @@ describe("TelegramAdapter", () => {
 
         const fakeClient = {
             async start() {
-                return { id: 99, displayName: "Userbot", isBot: false };
+                return { id: 99, displayName: "Userbot", isBot: true };
             },
             onNewMessage: {
                 add(handler: (msg: unknown) => void | Promise<void>) {
@@ -279,7 +307,7 @@ describe("TelegramAdapter", () => {
         };
         const fakeClient = {
             async start() {
-                return { id: 99, displayName: "Userbot", isBot: false };
+                return { id: 99, displayName: "Userbot", isBot: true };
             },
             onNewMessage: {
                 add(handler: (msg: unknown) => void | Promise<void>) {
@@ -350,7 +378,7 @@ describe("TelegramAdapter", () => {
 
         const fakeClient = {
             async start() {
-                return { id: 99, displayName: "Userbot", isBot: false };
+                return { id: 99, displayName: "Userbot", isBot: true };
             },
             onNewMessage: {
                 add() {},
@@ -1072,7 +1100,7 @@ interface TelegramClient {
 
         const fakeClient = {
             async start() {
-                return { id: 99, displayName: "Userbot", isBot: false };
+                return { id: 99, displayName: "Userbot", isBot: true };
             },
             onNewMessage: {
                 add(handler: (msg: unknown) => void | Promise<void>) {
@@ -1121,7 +1149,7 @@ interface TelegramClient {
 
         const fakeClient = {
             async start() {
-                return { id: 99, displayName: "Userbot", isBot: false };
+                return { id: 99, displayName: "Userbot", isBot: true };
             },
             onNewMessage: {
                 add(handler: (msg: unknown) => void | Promise<void>) {
@@ -1168,7 +1196,7 @@ interface TelegramClient {
 
         const fakeClient = {
             async start() {
-                return { id: 99, displayName: "Userbot", isBot: false };
+                return { id: 99, displayName: "Userbot", isBot: true };
             },
             onNewMessage: {
                 add(handler: (msg: unknown) => void | Promise<void>) {
