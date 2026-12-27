@@ -19,6 +19,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import mime from "mime-to-extensions";
+import { resolveExtByMagic } from "./image-magic.js";
 import { createLogger } from "./logger.js";
 
 const log = createLogger("media-downloader");
@@ -96,6 +97,23 @@ function resolveExt(mimeType?: string, fileName?: string): string {
     }
     // 3. fallback
     return ".bin";
+}
+
+/** 图片类目录：落盘扩展名以文件内容魔数为准，不信 fileName / mimeType */
+const MAGIC_EXT_CATEGORIES: ReadonlySet<MediaCategory> = new Set(["photos", "stickers"]);
+
+/**
+ * 解析落盘扩展名。photos / stickers 目录下若内容命中图片魔数，则以魔数为准：
+ * QQ 经常给 GIF 顶 .jpg/.png/.suf 后缀上报，按后缀落盘会让后续出站把它当静态图压平。
+ */
+function resolveExtForSave(buffer: Buffer, category: MediaCategory, mimeType?: string, fileName?: string): string {
+    const ext = resolveExt(mimeType, fileName);
+    if (!MAGIC_EXT_CATEGORIES.has(category)) return ext;
+    const magicExt = resolveExtByMagic(buffer, ext);
+    if (magicExt !== ext) {
+        log.debug("saveMedia: 文件后缀与内容不符，按魔数矫正", { category, declaredExt: ext, magicExt });
+    }
+    return magicExt;
 }
 
 function sha256(buffer: Buffer): string {
@@ -245,7 +263,7 @@ export class MediaDownloader {
             this.stickerContentIndex.delete(contentHash);
         }
 
-        const ext = resolveExt(opts.mimeType, opts.fileName);
+        const ext = resolveExtForSave(buffer, category, opts.mimeType, opts.fileName);
         const chatId = (opts.chatId ?? "unknown").replace(/:/g, "_");
         const msgId = opts.messageId ?? "0";
         // 清理 uniqueFileId 中的非法文件名字符
