@@ -132,6 +132,15 @@ function harness(callHost: CapabilityRegistryEnv["callHost"], bannedWords: strin
 }
 
 describe("Feishu proxy acknowledgement boundary", () => {
+    it("logs the reader-facing ack text for structured payloads and the original text for plain sends", async () => {
+        const h = harness(async method => ({ messageId: "om_sent", text: method === "feishu.sendMessage" ? "**加粗**" : "@_user_1 hi" }));
+        await h.proxy.sendMessage("oc_test", "post", { zh_cn: { title: "", content: [[{ tag: "md", text: "**加粗**" }]] } });
+        await h.proxy.sendText("oc_test", "hi", { mentions: [{ userId: "feishu:ou_user", displayName: "Alice" }] });
+        const sent = h.events.filter(event => event.type === "system.agent_message_sent").map(event => event.text);
+        assert.deepEqual(sent, ["**加粗**", "hi"]);
+        assert.ok(!h.outputs.some(line => line.includes("{\"zh_cn\"")));
+    });
+
     it("creates and records a new topic through the dedicated host route", async () => {
         const h = harness(async () => ({
             messageId: "om_topic_root",

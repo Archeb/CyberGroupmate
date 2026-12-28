@@ -18,6 +18,7 @@ const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_CONTENT_BYTES = 256 * 1024;
 const MAX_TEXT_BYTES = 20 * 1024;
 const TIMEOUT_MS = 30_000;
+const DOWNLOAD_TIMEOUT_MS = 120_000;
 const DEDUP_LIMIT = 10_000;
 const THREAD_CONTINUATION_LIMIT = 1_000;
 const CHAT_MEMBER_PAGE_SIZE = 100;
@@ -163,6 +164,9 @@ const FEISHU_NATIVE_READ_ACTIONS = new Set([
     "chatModeration.get", "chatAnnouncement.get", "chatAnnouncementBlock.list", "chatMenuTree.get",
 ]);
 const MESSAGE_TYPES = new Set(["text", "post", "interactive", "share_chat", "share_user"]);
+const CARD_SCHEMA_2_0_REQUIRED =
+    "Feishu interactive cards must declare schema \"2.0\": { schema: \"2.0\", header?: { title: \"标题\", template: \"blue\" }, body: { elements: [{ tag: \"markdown\", content: \"...\" }] } }. " +
+    "Structure reference: https://open.feishu.cn/document/feishu-cards/card-json-v2-structure.md";
 const CARD_MSG_CONTENT_TYPE = "user_card_content";
 const DEGRADED_CARD_PATTERN = /请升级至最新版本客户端|Please upgrade to the latest version of the client/i;
 const MEDIA_TYPES = new Set(["photo", "document", "audio", "video"]);
@@ -388,6 +392,62 @@ function content(value: unknown): RecordValue {
     } catch {
         throw new Error("Feishu invalid message content");
     }
+}
+
+/**
+ * Renders Feishu rich content — post nodes and card elements are both `tag`-labelled trees — into the text a reader sees.
+ * Non-text nodes get a label (`[Image]`, `[Video]`, `[Button]`, `[Select]`, `---`); `value` is callback data and never shown.
+ * No mention/media side effects: callers collect those from the same tree beforehand.
+ */
+const SELECT_LIKE_TAGS = new Set(["select_static", "select_person", "overflow", "date_picker", "picker_time", "picker_date", "picker_datetime", "checkbox", "radio", "checker"]);
+const CONTENT_SKIP_KEYS = new Set(["tag", "title", "subtitle", "content", "text", "alt", "placeholder", "value", "options", "columns", "href", "user_id", "user_name", "emoji_type", "style", "template", "schema", "config"]);
+
+function renderFeishuContent(root: unknown): string {
+    const oneLine = (value: string) => value.replace(/\s*\n\s*/g, " ").trim();
+    const render = (node: unknown, inline: boolean): string => {
+        if (typeof node === "string") return node;
+        if (Array.isArray(node)) {
+            // Post `content` is an array of rows; nodes inside one row are inline, rows are paragraphs.
+            if (node.length > 0 && node.every(Array.isArray)) return node.map(row => render(row, true)).filter(Boolean).join("\n");
+            return node.map(child => render(child, false)).filter(Boolean).join(inline ? "" : "\n");
+        }
+        if (!node || typeof node !== "object") return "";
+        const item = record(node);
+        const tag = string(item.tag);
+        const visible: string[] = [];
+        for (const key of ["title", "subtitle", "content", "text", "alt", "placeholder"]) {
+            // A post carrying content_v2 keeps the original markdown there; `content` is Feishu's lossy legacy view of the same rows.
+            if (key === "content" && Array.isArray(item.content_v2)) continue;
+            const value = item[key];
+            if (typeof value === "string") { if (value) visible.push(value); }
+            else if (value && typeof value === "object") { const rendered = render(value, false); if (rendered) visible.push(rendered); }
+        }
+        const children: string[] = [];
+        for (const [key, child] of Object.entries(item)) {
+            if (CONTENT_SKIP_KEYS.has(key) || !child || typeof child !== "object") continue;
+            const rendered = render(child, false);
+            if (rendered) children.push(rendered);
+        }
+        const body = [...visible, ...children].join("\n");
+        switch (tag) {
+            case "hr": return "---";
+            case "a": return string(item.text) || string(item.href);
+            case "at": return `@${string(item.user_name) || string(item.user_id)}`;
+            case "emotion": return formatFeishuEmoji(string(item.emoji_type));
+            case "img": return oneLine(`[Image] ${body}`);
+            case "media": return "[Video]";
+            case "button": return oneLine(`[Button] ${body}`);
+            case "input": return oneLine(`[Input] ${body}`);
+            case "column_set": return (Array.isArray(item.columns) ? item.columns : []).map(column => render(column, false)).filter(Boolean).join(" | ");
+            default: break;
+        }
+        if (SELECT_LIKE_TAGS.has(tag)) {
+            const options = (Array.isArray(item.options) ? item.options : []).map(option => render(option, false)).filter(Boolean).join(" / ");
+            return oneLine(`[Select] ${[body, options].filter(Boolean).join("：")}`);
+        }
+        return body;
+    };
+    return render(root, false).slice(0, MAX_TEXT_BYTES);
 }
 
 function encodeReference(ref: MediaReference): string {
@@ -1059,7 +1119,7 @@ export class FeishuAdapter implements PlatformAdapter {
         }), session);
     }
 
-    private normalize(message: RecordValue, sender: RecordValue, chatType?: string): RecordValue {
+    private normalize(message: RecordValue, sender: RecordValue, chatType?: string, mediaOwner?: Pick<MediaReference, "chatId" | "messageId">): RecordValue {
         const messageId = rawId(message.message_id, "om_");
         const chatId = compositeId(message.chat_id, "oc_");
         const senderId = record(sender.sender_id).open_id ?? sender.open_bot_id ?? (sender.id_type === "open_id" ? sender.id : undefined);
@@ -1083,7 +1143,7 @@ export class FeishuAdapter implements PlatformAdapter {
         const media: MediaInfo[] = [];
         const addMedia = (key: unknown, resourceType: "image" | "file", name?: unknown, size?: unknown, mediaType?: MediaInfo["type"]) => {
             if (typeof key !== "string" || !/^[A-Za-z0-9_-]{1,512}$/.test(key)) return;
-            const ref: MediaReference = { chatId, messageId, key, type: resourceType };
+            const ref: MediaReference = { chatId, messageId, ...mediaOwner, key, type: resourceType };
             const fileId = encodeReference(ref);
             media.push({ type: mediaType ?? (resourceType === "image" ? "photo" : "document"), fileId, uniqueFileId: uniqueId(ref), ...(mediaType === "sticker" ? { sendableFileId: fileId } : {}), fileName: string(name) || undefined, fileSize: typeof size === "number" && Number.isFinite(size) && size >= 0 ? size : undefined });
         };
@@ -1125,27 +1185,27 @@ export class FeishuAdapter implements PlatformAdapter {
                 break;
             case "interactive":
             case "card":
-                text = this.cardText(body) || "[Interactive card]";
+                text = renderFeishuContent(body) || "[Interactive card]";
                 break;
             case "post": {
+                // Feishu keeps the original markdown only in content_v2; content is a lossy legacy view (bold/inline code/table degrade to text).
                 const post = Array.isArray(body.content) ? body : record(body.zh_cn ?? body.en_us ?? Object.values(body)[0]);
-                const rows = Array.isArray(post.content) ? post.content : [];
-                text = [string(post.title), ...rows.map(row => (Array.isArray(row) ? row : []).map(item => {
-                    const node = record(item);
-                    if (node.tag === "text" || node.tag === "md" || node.tag === "code_block") return string(node.text);
-                    if (node.tag === "a") return string(node.text) || string(node.href);
+                const rows = Array.isArray(post.content_v2) ? post.content_v2 : Array.isArray(post.content) ? post.content : [];
+                for (const node of rows.flat().map(record)) {
                     if (node.tag === "at") {
                         const id = string(node.user_id);
                         if ((id === "all" || ID_PATTERNS.ou_.test(id)) && !mentions.some(mention => mention.rawUserId === id)) {
                             const displayName = string(node.user_name) || id;
                             mentions.push({ userId: `feishu:${id}`, rawUserId: id, displayName, isSelf: id === this.botOpenId, isAll: id === "all" });
                         }
-                        return labels.get(id) ?? `@${string(node.user_name) || id}`;
+                    } else if (node.tag === "img") {
+                        addMedia(node.image_key, "image");
+                    } else if (node.tag === "media") {
+                        addMedia(node.file_key, "file", undefined, undefined, "video");
+                        if (node.image_key) addMedia(node.image_key, "image");
                     }
-                    if (node.tag === "img") { addMedia(node.image_key, "image"); return "[Image]"; }
-                    if (node.tag === "emotion") return formatFeishuEmoji(string(node.emoji_type));
-                    return "";
-                }).join(""))].filter(Boolean).join("\n");
+                }
+                text = renderFeishuContent(post);
                 break;
             }
             default:
@@ -1173,13 +1233,23 @@ export class FeishuAdapter implements PlatformAdapter {
             childrenByParent.set(upperMessageId, children);
         }
 
+        // 转发返回的 key 属于接收会话中的合并消息，不属于原会话的子消息。
+        // 下载时重新读取此父消息校验 key，不能用子消息 ID 绕过跨会话限制。
+        const mediaOwner = { chatId: compositeId(parent.chat_id, "oc_"), messageId: rawId(parent.message_id, "om_") };
         let remainingMessages = 100;
         const expand = (message: RecordValue, inheritedChatType: string | undefined, ancestors: ReadonlySet<string>): RecordValue => {
-            const { mediaInfo: _mediaInfo, mediaInfos: _mediaInfos, ...base } = this.normalize(
+            const { mediaInfo: _mediaInfo, mediaInfos, ...base } = this.normalize(
                 message,
                 record(message.sender),
                 string(message.chat_type) || inheritedChatType,
+                mediaOwner,
             );
+            // 飞书仍不支持下载贴纸；不要生成看似可用的转发贴纸引用。
+            const media = (mediaInfos as MediaInfo[]).filter(item => item.type !== "sticker");
+            if (media.length > 0) {
+                base.mediaInfo = media.length > 1 ? { ...media[0], attachments: media } : media[0];
+                base.mediaInfos = media;
+            }
             const messageId = string(message.message_id);
             if (!messageId || ancestors.has(messageId)) return base;
 
@@ -1195,6 +1265,14 @@ export class FeishuAdapter implements PlatformAdapter {
             }
             if (children.length === 0) return base;
 
+            const allMedia = [...new Map([
+                ...media,
+                ...children.flatMap(child => (child.mediaInfos as MediaInfo[] | undefined) ?? []),
+            ].map(item => [item.fileId, item])).values()];
+            if (allMedia.length > 0) {
+                base.mediaInfo = allMedia.length > 1 ? { ...allMedia[0], attachments: allMedia } : allMedia[0];
+                base.mediaInfos = allMedia;
+            }
             const text = ["[Merged forwarded messages]", ...children.map(child => {
                 const author = string(child.displayName) || string(child.userId);
                 return `- ${author}: ${string(child.text).replace(/\n/g, "\n  ")}`;
@@ -1252,25 +1330,6 @@ export class FeishuAdapter implements PlatformAdapter {
         } catch {
             return undefined;
         }
-    }
-
-    private cardText(value: unknown): string {
-        const parts: string[] = [];
-        const visit = (node: unknown): void => {
-            if (typeof node === "string") return;
-            if (Array.isArray(node)) { for (const child of node) visit(child); return; }
-            const item = record(node);
-            for (const key of ["title", "content", "text", "value"]) {
-                if (typeof item[key] === "string" && item[key]) parts.push(item[key] as string);
-            }
-            for (const child of Object.values(item)) {
-                if (child && typeof child === "object") visit(child);
-            }
-        };
-        const card = record(value);
-        if (card.header) visit(card.header);
-        visit(value);
-        return [...new Set(parts)].join("\n").slice(0, MAX_TEXT_BYTES);
     }
 
     private async receive(value: unknown, session: AbortController): Promise<void> {
@@ -1380,7 +1439,7 @@ export class FeishuAdapter implements PlatformAdapter {
         const prepared = [...mentions.map(value => this.formatMention(value.userId, value.displayName)), text].join(" ");
         if (Buffer.byteLength(prepared) > MAX_TEXT_BYTES) throw new Error("Feishu text too large");
         const ack = await this.send(chatId, "text", { text: prepared }, options);
-        return { ...ack, mentions: mentions.map(({ userId }) => ({ userId })) };
+        return { ...ack, text, mentions: mentions.map(({ userId }) => ({ userId })) };
     }
 
     async createTopic(chatId: string, text: string, options: FeishuCreateTopicOptions = {}): Promise<RecordValue> {
@@ -1406,6 +1465,7 @@ export class FeishuAdapter implements PlatformAdapter {
             throw new Error("Feishu unsupported message type");
         }
         const value = record(body);
+        if (type === "interactive") this.assertCardSchema20(value);
         const encoded = JSON.stringify(value);
         if (Buffer.byteLength(encoded) > MAX_CONTENT_BYTES) throw new Error("Feishu content too large");
         return this.send(chatId, type, value, options);
@@ -1421,7 +1481,22 @@ export class FeishuAdapter implements PlatformAdapter {
         const response = options.replyToMessageId
             ? await this.api(() => client.im.v1.message.reply({ path: { message_id: rawId(options.replyToMessageId, "om_") }, data: { ...data, reply_in_thread: options.replyInThread ?? (parent?.threadId ? true : undefined) } }))
             : await this.api(() => client.im.v1.message.create({ params: { receive_id_type: "chat_id" }, data: { ...data, receive_id: rawId(chatId, "oc_") } }));
-        return this.messageAck(chatId, record(response.data), options);
+        return this.messageAck(chatId, record(response.data), options, { text: this.outboundText(type, body) });
+    }
+
+    /** Only schema 2.0 cards may leave this adapter; `{ type: "card", data: { card_id } }` references a CardKit entity and is exempt. */
+    private assertCardSchema20(card: RecordValue): void {
+        if (card.schema !== "2.0" && card.type !== "card") throw new Error(CARD_SCHEMA_2_0_REQUIRED);
+    }
+
+    /** The text a group member sees for an outbound body, so logs and receipts never show raw payload JSON. */
+    private outboundText(type: string, body: RecordValue): string {
+        if (type === "text") return string(body.text);
+        if (type === "post") return renderFeishuContent(body);
+        if (type === "interactive") return renderFeishuContent(body) || "[Interactive card]";
+        if (type === "share_chat") return "[Shared chat]";
+        if (type === "share_user") return "[Shared user]";
+        return "";
     }
 
     private messageAck(chatId: string, result: RecordValue, options: FeishuSendOptions, extra: RecordValue = {}): RecordValue {
@@ -1452,14 +1527,14 @@ export class FeishuAdapter implements PlatformAdapter {
                 path: { message_id: rawId(options.replyToMessageId, "om_") },
                 data: { template_id: templateId, template_variable: variables, reply_in_thread: options.replyInThread ?? (parent.threadId ? true : undefined), uuid: options.uuid },
             }));
-            return this.messageAck(chatId, record(response.data), options, { templateId });
+            return this.messageAck(chatId, record(response.data), options, { templateId, text: `[Template card ${templateId}]` });
         }
         if (!message.createByCard) throw new Error("Feishu template card send API unavailable");
         const response = await this.api(() => message.createByCard!({
             params: { receive_id_type: "chat_id" },
             data: { receive_id: rawId(chatId, "oc_"), template_id: templateId, template_variable: variables, uuid: options.uuid },
         }));
-        return this.messageAck(chatId, record(response.data), options, { templateId });
+        return this.messageAck(chatId, record(response.data), options, { templateId, text: `[Template card ${templateId}]` });
     }
 
     async sendCard(chatId: string, card: RecordValue, options: FeishuSendOptions = {}): Promise<RecordValue> {
@@ -1467,13 +1542,14 @@ export class FeishuAdapter implements PlatformAdapter {
         this.validateOptions(options);
         const encoded = JSON.stringify(card);
         if (Buffer.byteLength(encoded) > MAX_CONTENT_BYTES) throw new Error("Feishu card too large");
+        this.assertCardSchema20(card);
         const create = this.requireClient().cardkit?.v1?.card?.create;
         if (!create) throw new Error("Feishu CardKit create API unavailable");
         const created = await this.api(() => create({ data: { type: "card_json", data: encoded } }));
         const cardId = string(record(created.data).card_id);
         if (!/^[A-Za-z0-9_-]{1,200}$/.test(cardId)) throw new Error("Feishu CardKit create failed");
         const ack = await this.send(chatId, "interactive", { type: "card", data: { card_id: cardId } }, options);
-        return { ...ack, cardId };
+        return { ...ack, cardId, text: renderFeishuContent(card) || "[Interactive card]" };
     }
 
     private cardUpdateOptions(cardId: string, options: RecordValue): { sequence: number; uuid?: string } {
@@ -1513,6 +1589,7 @@ export class FeishuAdapter implements PlatformAdapter {
         this.assertWritable(chatId);
         const encoded = JSON.stringify(card);
         if (Buffer.byteLength(encoded) > MAX_CONTENT_BYTES) throw new Error("Feishu card too large");
+        this.assertCardSchema20(card);
         const cardId = await this.cardIdForMessage(chatId, messageId);
         const update = this.requireClient().cardkit?.v1?.card?.update;
         if (!update) throw new Error("Feishu CardKit update API unavailable");
@@ -2400,7 +2477,7 @@ export class FeishuAdapter implements PlatformAdapter {
         const ref = parseReference(fileId);
         if (chatId !== undefined && compositeId(chatId, "oc_") !== ref.chatId || messageId !== undefined && rawId(messageId, "om_") !== ref.messageId || uniqueFileId !== undefined && uniqueFileId !== uniqueId(ref)) throw new Error("Feishu media ownership mismatch");
         const message = await this.getMessage(ref.chatId, ref.messageId);
-        const media = (message.mediaInfos as MediaInfo[]).find(item => item.fileId === encodeReference(ref));
+        const media = (message.mediaInfos as MediaInfo[] | undefined)?.find(item => item.fileId === encodeReference(ref));
         if (!media) throw new Error("Feishu resource does not belong to message");
         if (media.fileSize !== undefined && media.fileSize > MAX_DOWNLOAD_BYTES) throw new Error("Feishu media too large");
         const fileName = typeof media.fileName === "string" && media.fileName ? media.fileName : undefined;
@@ -2428,7 +2505,8 @@ export class FeishuAdapter implements PlatformAdapter {
                 }
                 return Buffer.concat(chunks, size);
             };
-            const buffer = await bounded(collect(), this.requestTimeoutMs, undefined, () => stream?.destroy());
+            // 100 MB 的文件传输不能沿用普通 API 的 30 秒总时限；请求头仍使用原超时。
+            const buffer = await bounded(collect(), DOWNLOAD_TIMEOUT_MS, undefined, () => stream?.destroy());
             if (ref.type === "image" && mimeType === undefined && fileName === undefined) {
                 mimeType = sniffImageMime(buffer);
             }

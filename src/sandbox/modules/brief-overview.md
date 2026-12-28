@@ -35,11 +35,11 @@ modules/emergency.d.ts — 紧急拉黑模块类型定义 遇到你无法处理�
 - `getThreadMessages`: 首页接受话题 ID（omt_）或消息 ID（om_）。续页请使用返回的 threadId、pageToken 和 sortType。 首页的 rootMessage 为根消息，已撤回时为 null，无法确定根消息时省略。续页不返回根消息。
 - `createTopic`: 在话题群或话题形式群中创建一个新的文本话题。普通群会拒绝，不会退化为主频道消息。
 - `sendText`: sendText(chatId, text, options?)
-- `sendMessage`: 发送飞书原生 text/post/interactive/share_chat/share_user 消息。
+- `sendMessage`: 发送飞书原生 text/post/interactive/share_chat/share_user 消息。 interactive 只接受 schema 2.0 卡片（{ schema: "2.0", body: { elements: [...] } }），1.0 的 config+elements 会被拒绝。 结构参考：https://open.feishu.cn/document/feishu-cards/card-json-v2-structure.md
 - `sendMedia`: sendMedia(chatId, media, options?)
 - `sendSticker`: 复用机器人收到过的飞书表情包。fileId 使用入站 sticker 的 mediaInfo.sendableFileId/fileId。
 - `sendTemplateCard`: 使用卡片搭建工具的模板 ID 发送或回复模板卡片。
-- `sendCard`: 创建 CardKit 卡片实体并发送；适用于后续局部或流式更新。
+- `sendCard`: 创建 CardKit 卡片实体并发送；适用于后续局部或流式更新。只接受 schema 2.0 卡片，1.0 会被拒绝。 结构参考：https://open.feishu.cn/document/feishu-cards/card-json-v2-structure.md
 - `updateTemplateCard`: updateTemplateCard(chatId, messageId, templateId, variables?)
 - `updateCard`: updateCard(chatId, messageId, card, options?)
 - `patchCard`: patchCard(chatId, messageId, actions, options?)
@@ -53,7 +53,7 @@ modules/emergency.d.ts — 紧急拉黑模块类型定义 遇到你无法处理�
 - `getChatAnnouncement`: 读取群公告，自动兼容两种形态： - 旧版 doc：返回 content（旧版云文档格式） - 新版 docx：im.v1 会报 232097，自动回退到 docx 接口并返回 text + blocks
 - `getBotInfo`: 机器人自身信息（open_id、app_id、名称、头像、可用状态）。
 - `leaveChat`: 机器人主动退群（飞书允许机器人随时将自己移出群组）。
-- `downloadMedia`: downloadMedia(fileId, chatId?, messageId?, uniqueFileId?)
+- `downloadMedia`: 返回 Downloads 内路径。合并转发附件使用返回的 fileId、当前 chatId 和合并转发父消息的 messageId，不使用子消息的原会话 ID。文件最多 100 MiB，传输超时为 120 秒。
 - `callApi`: 调用受控的飞书 IM 原生 API。chatId 是安全归属上下文；payload 保持 SDK 的 { path, params, data } 形状。 消息、表情、Pin、群资料、成员、管理员、群菜单、群发言权限、群公告和群置顶能力均通过此入口开放。 转发仅支持 receive_id_type: "chat_id"，收件人与所有源消息必须属于 chatId；不开放全局群聊发现。
 
 ## fs

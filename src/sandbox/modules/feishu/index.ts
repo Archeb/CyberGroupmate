@@ -177,7 +177,9 @@ export function createFeishuClientProxy(
                 });
             };
             const mediaPayload = typeof payload !== "string" && "path" in payload ? payload : undefined;
-            emitSent(ack, typeof payload === "string" || !mediaPayload ? text : "", options?.replyToMessageId, mediaPayload ? {
+            // Structured payloads (post/cards) carry the reader-facing text on the ack; raw payload JSON must never be logged as "sent text".
+            const sentText = typeof payload !== "string" && typeof ack.text === "string" && ack.text ? ack.text : text;
+            emitSent(ack, !mediaPayload ? sentText : "", options?.replyToMessageId, mediaPayload ? {
                 type: mediaPayload.type,
                 fileName: mediaPayload.fileName ?? basename(mediaPayload.path),
             } : undefined);

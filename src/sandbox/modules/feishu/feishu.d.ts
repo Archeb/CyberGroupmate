@@ -200,14 +200,21 @@ export interface FeishuClient {
     /** 在话题群或话题形式群中创建一个新的文本话题。普通群会拒绝，不会退化为主频道消息。 */
     createTopic(chatId: string, text: string, options?: FeishuCreateTopicOptions): Promise<FeishuMessageAck | null>;
     sendText(chatId: string, text: string, options?: FeishuTextOptions): Promise<FeishuMessageAck | null>;
-    /** 发送飞书原生 text/post/interactive/share_chat/share_user 消息。 */
+    /**
+     * 发送飞书原生 text/post/interactive/share_chat/share_user 消息。
+     * interactive 只接受 schema 2.0 卡片（{ schema: "2.0", body: { elements: [...] } }），1.0 的 config+elements 会被拒绝。
+     * 结构参考：https://open.feishu.cn/document/feishu-cards/card-json-v2-structure.md
+     */
     sendMessage(chatId: string, type: "text" | "post" | "interactive" | "share_chat" | "share_user", content: Record<string, unknown>, options?: FeishuSendOptions): Promise<FeishuMessageAck | null>;
     sendMedia(chatId: string, media: FeishuMedia, options?: FeishuSendOptions): Promise<FeishuMessageAck | null>;
     /** 复用机器人收到过的飞书表情包。fileId 使用入站 sticker 的 mediaInfo.sendableFileId/fileId。 */
     sendSticker(chatId: string, fileId: string, options?: FeishuSendOptions): Promise<FeishuMessageAck | null>;
     /** 使用卡片搭建工具的模板 ID 发送或回复模板卡片。 */
     sendTemplateCard(chatId: string, templateId: string, variables?: Record<string, unknown>, options?: FeishuSendOptions): Promise<FeishuMessageAck | null>;
-    /** 创建 CardKit 卡片实体并发送；适用于后续局部或流式更新。 */
+    /**
+     * 创建 CardKit 卡片实体并发送；适用于后续局部或流式更新。只接受 schema 2.0 卡片，1.0 会被拒绝。
+     * 结构参考：https://open.feishu.cn/document/feishu-cards/card-json-v2-structure.md
+     */
     sendCard(chatId: string, card: Record<string, unknown>, options?: FeishuSendOptions): Promise<FeishuMessageAck | null>;
     updateTemplateCard(chatId: string, messageId: string, templateId: string, variables?: Record<string, unknown>): Promise<unknown>;
     updateCard(chatId: string, messageId: string, card: Record<string, unknown>, options?: FeishuCardUpdateOptions): Promise<unknown>;
@@ -237,6 +244,7 @@ export interface FeishuClient {
     getBotInfo(): Promise<FeishuBotInfo>;
     /** 机器人主动退群（飞书允许机器人随时将自己移出群组）。 */
     leaveChat(chatId: string): Promise<{ chatId: string; left: boolean }>;
+    /** 返回 Downloads 内路径。合并转发附件使用返回的 fileId、当前 chatId 和合并转发父消息的 messageId，不使用子消息的原会话 ID。文件最多 100 MiB，传输超时为 120 秒。 */
     downloadMedia(fileId: string, chatId?: string, messageId?: string, uniqueFileId?: string): Promise<string>;
     /**
      * 调用受控的飞书 IM 原生 API。chatId 是安全归属上下文；payload 保持 SDK 的 { path, params, data } 形状。
