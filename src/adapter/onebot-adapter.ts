@@ -13,6 +13,7 @@ import { isNewerThanWatermark, summarizeBackfillNotes } from "./backfill.js";
 import type { MediaDownloader } from "../core/media-downloader.js";
 import type { StickerSendPolicy } from "../core/sticker-send-policy.js";
 import { ensureSupportedFormat } from "../core/vision-processor.js";
+import { detectImageFromFile } from "../core/image-magic.js";
 import { composeChatId, ensureCompositeId, getRawId, parseChatId } from "../core/chat-id.js";
 import { assertNoAccidentalTextMention, outgoingOneBotMentions, validateOneBotMentionTarget } from "../core/onebot-mentions.js";
 import { createLogger } from "../core/logger.js";
@@ -1185,28 +1186,19 @@ export class OneBotAdapter implements PlatformAdapter {
         const isAnimated = this.isAnimatedImagePath(resolvedPath);
 
         if (options?.preserveAnimation && isAnimated) {
-            // 动图路径：webm/tgs → GIF，GIF 直接保留
+            // 动图路径：按真实内容（而非扩展名）分流，GIF 直接保留，其余转 GIF
             let normalizedPath = resolvedPath;
-            if (lowerPath.endsWith(".webm") || lowerPath.endsWith(".tgs")) {
-                normalizedPath = this.convertToAnimatedGif(resolvedPath);
-            } else if (lowerPath.endsWith(".webp")) {
-                // .webp 后缀但实际是 GIF 的文件，重命名为 .gif 确保 NapCat 正确识别
-                const head = readFileSync(resolvedPath).subarray(0, 4);
-                if (head[0] === 0x47 && head[1] === 0x49 && head[2] === 0x46) {
-                    // 实际是 GIF，复制为 .gif 扩展名
-                    const stat = statSync(resolvedPath);
-                    const hash = createHash("sha1").update(`${resolvedPath}:${stat.size}:${stat.mtimeMs}:rename-gif`).digest("hex").slice(0, 16);
-                    const outDir = path.resolve(process.cwd(), "workspace", "Downloads", "other", "qq-converted");
-                    mkdirSync(outDir, { recursive: true });
-                    const outPath = path.join(outDir, `${path.basename(resolvedPath, path.extname(resolvedPath))}_${hash}.gif`);
-                    if (!existsSync(outPath)) {
-                        writeFileSync(outPath, readFileSync(resolvedPath));
-                    }
-                    normalizedPath = outPath;
-                } else {
-                    // 真正的 animated webp，转 GIF
-                    normalizedPath = this.convertToAnimatedGif(resolvedPath);
+            const head = detectImageFromFile(resolvedPath);
+            if (head?.kind === "gif") {
+                // 真实内容是 GIF：后缀不是 .gif 时复制一份改成 .gif，确保协议端正确识别为动图
+                if (!lowerPath.endsWith(".gif")) {
+                    normalizedPath = this.copyWithExtension(resolvedPath, ".gif", "rename-gif");
                 }
+            } else if (head?.animated) {
+                // APNG / 动态 WebP：转 GIF
+                normalizedPath = this.convertToAnimatedGif(resolvedPath);
+            } else if (lowerPath.endsWith(".webm") || lowerPath.endsWith(".tgs")) {
+                normalizedPath = this.convertToAnimatedGif(resolvedPath);
             }
             if (options?.resizeForQqSticker) {
                 normalizedPath = this.resizeStickerImageForQq(normalizedPath);
@@ -1230,27 +1222,36 @@ export class OneBotAdapter implements PlatformAdapter {
         return normalizedPath;
     }
 
-    /** 判断文件是否为动图格式（GIF / webm / tgs / 扩展名不匹配但实际为 GIF 的 webp） */
+    /** 判断文件是否为动图：webm/tgs 看扩展名，其余图片按文件头魔数识别 GIF / APNG / 动态 WebP（不信扩展名） */
     private isAnimatedImagePath(filePath: string): boolean {
         const ext = path.extname(filePath).toLowerCase();
-        if (ext === ".gif" || ext === ".webm" || ext === ".tgs") return true;
-        // .webp 文件可能实际是 GIF（QQ/NapCat 有时用 .webp 扩展名存 GIF）
-        // 或者是 animated webp（含 ANMF chunk）
-        if (ext === ".webp" && existsSync(filePath)) {
-            try {
-                const buf = readFileSync(filePath);
-                // 实际内容是 GIF？
-                if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) return true; // "GIF"
-                // Animated WebP: RIFF header + WEBP + 检查 ANMF chunk
-                if (buf.length >= 12 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP") {
-                    return buf.includes(Buffer.from("ANMF"));
-                }
-            } catch { /* ignore */ }
-        }
-        return false;
+        if (ext === ".webm" || ext === ".tgs") return true;
+        return detectImageFromFile(filePath)?.animated === true;
     }
 
-    /** 将 webm/tgs/animated-webp 动图转为 GIF（带调色板优化） */
+    /**
+     * 把文件原样复制到 qq-converted/ 并换成指定扩展名（内容不变）。
+     * 用于真实内容与后缀不符的文件，让协议端按正确类型识别。
+     */
+    private copyWithExtension(sourcePath: string, newExt: string, tag: string): string {
+        const stat = statSync(sourcePath);
+        const hash = createHash("sha1")
+            .update(`${sourcePath}:${stat.size}:${stat.mtimeMs}:${tag}`)
+            .digest("hex")
+            .slice(0, 16);
+        const outDir = path.resolve(process.cwd(), "workspace", "Downloads", "other", "qq-converted");
+        mkdirSync(outDir, { recursive: true });
+        const outPath = path.join(outDir, `${path.basename(sourcePath, path.extname(sourcePath))}_${hash}${newExt}`);
+        if (!existsSync(outPath)) {
+            writeFileSync(outPath, readFileSync(sourcePath));
+        }
+        return outPath;
+    }
+
+    /**
+     * 将 webm/tgs/APNG/animated-webp 转为 GIF（带调色板优化）。
+     * 转码失败时返回原路径；调用方 resizeStickerImageForQq 会按魔数识别出它仍是动图并透传，不会压成静态图。
+     */
     private convertToAnimatedGif(sourcePath: string): string {
         const stat = statSync(sourcePath);
         const hash = createHash("sha1")
@@ -1359,15 +1360,27 @@ export class OneBotAdapter implements PlatformAdapter {
     }
 
     private resizeStickerImageForQq(sourcePath: string): string {
+        // 按真实内容而非扩展名判定：顶 .jpg/.png 后缀的 GIF/APNG/动态 WebP 不能被当成静态图
+        const head = detectImageFromFile(sourcePath);
+        const animated = head?.animated === true;
+        const isGif = head?.kind === "gif";
+        // 动图缓存换新 suffix：旧 sticker-anim-w200 键下可能残留按扩展名误判生成的坏缓存
+        const suffix = isGif ? "sticker-anim-w200-v2" : animated ? "sticker-anim-passthrough-v2" : "sticker-w200";
         const stat = statSync(sourcePath);
-        const isGif = sourcePath.toLowerCase().endsWith(".gif");
-        const suffix = isGif ? "sticker-anim-w200" : "sticker-w200";
         const hash = createHash("sha1")
             .update(`${sourcePath}:${stat.size}:${stat.mtimeMs}:${suffix}`)
             .digest("hex")
             .slice(0, 16);
         const outDir = path.resolve(process.cwd(), "workspace", "Downloads", "other", "qq-converted");
         mkdirSync(outDir, { recursive: true });
+
+        // 非 GIF 动图（APNG / 动态 WebP 等，通常是转 GIF 失败后的回退）：
+        // ffmpeg 无法直接缩放时宁可不缩尺寸，也绝不送进 -frames:v 1 把它压成单帧静态图
+        if (animated && !isGif) {
+            log.warn("贴纸为非 GIF 动图且未能转为 GIF，跳过缩放直接透传原文件", { sourcePath, kind: head?.kind });
+            return sourcePath;
+        }
+
         const outExt = isGif ? ".gif" : ".png";
         const outPath = path.join(outDir, `${path.basename(sourcePath, path.extname(sourcePath))}_${hash}_w200${outExt}`);
         if (existsSync(outPath)) {
@@ -1375,11 +1388,12 @@ export class OneBotAdapter implements PlatformAdapter {
         }
         try {
             if (isGif) {
-                // 动画 GIF 缩放：保持帧，使用调色板优化
+                // 动画 GIF 缩放：保持帧，使用调色板优化（palettegen 默认保留透明索引，GIF muxer 默认无限循环）
                 execFileSync("ffmpeg", [
                     "-hide_banner", "-loglevel", "error",
                     "-i", sourcePath,
                     "-vf", "scale=200:-2:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
+                    "-loop", "0",
                     outPath,
                 ], {
                     timeout: 15000,
