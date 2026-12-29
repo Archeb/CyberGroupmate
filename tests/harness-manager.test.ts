@@ -7,7 +7,7 @@ import { buildHarnessEnv, getHarnessHome, getHarnessInstructionPath, writeHarnes
 import { HarnessManager } from "../src/harness/manager.js";
 import { serializeClaudeMcpConfig, serializeCodexMcpConfig, serializeCopilotMcpConfig } from "../src/harness/mcp-config.js";
 import { buildSystemPrompt, buildTaskPrompt, renderPendingFile, selectPendingNotifications } from "../src/harness/prompt.js";
-import type { HarnessLaunchOptions, HarnessMcpConfig } from "../src/harness/types.js";
+import type { HarnessLaunchOptions, HarnessMcpConfig, HarnessRunRecord } from "../src/harness/types.js";
 import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 
@@ -397,6 +397,40 @@ describe("Harness last-success baseline persistence", () => {
             fakeChild.removeAllListeners();
         } finally {
             rmSync(root, { recursive: true, force: true });
+        }
+    });
+});
+
+describe("Harness event summary truncation", () => {
+    it("keeps surrogate pairs intact at the UTF-16 limit", async () => {
+        const { manager } = createTestManager(join(process.cwd(), "workspace", ".test-harness-unicode"));
+        const stdout = new EventEmitter();
+        const child = Object.assign(new EventEmitter(), { stdout, stderr: null }) as unknown as ChildProcess;
+        const record: HarnessRunRecord = {
+            id: "unicode", startedAt: 0, trigger: "enqueued", pendingCount: 0,
+            harness: "test", events: [], eventCount: 0,
+        };
+        try {
+            (manager as unknown as {
+                collectOutput(child: ChildProcess, record: HarnessRunRecord): void;
+            }).collectOutput(child, record);
+
+            const cases = [
+                { text: "a".repeat(699) + "😀end", expected: "a".repeat(699) + "..." },
+                { text: "a".repeat(698) + "😀end", expected: "a".repeat(698) + "😀..." },
+                { text: "a".repeat(698) + "😀", expected: "a".repeat(698) + "😀" },
+                { text: "a".repeat(701), expected: "a".repeat(700) + "..." },
+                { text: "a".repeat(2000), expected: "a".repeat(700) + "..." },
+                { text: "", expected: "" },
+                { text: "-42", expected: "-42" },
+            ];
+            for (const { text, expected } of cases) {
+                const event = { type: "item.completed", item: { type: "agent_message", text } };
+                stdout.emit("data", Buffer.from(JSON.stringify(event) + "\n"));
+                assert.equal(record.events.at(-1)?.text, `assistant: ${expected}`);
+            }
+        } finally {
+            await manager.shutdown();
         }
     });
 });

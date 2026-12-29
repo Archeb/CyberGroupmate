@@ -883,5 +883,9 @@ function summarizeHarnessEvent(event: Record<string, unknown>): string {
 }
 
 function truncate(text: string, max: number): string {
-    return text.length > max ? `${text.slice(0, max)}...` : text;
+    if (text.length <= max) return text;
+    const last = text.charCodeAt(max - 1);
+    const next = text.charCodeAt(max);
+    const splitsPair = last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff;
+    return `${text.slice(0, splitsPair ? max - 1 : max)}...`;
 }
