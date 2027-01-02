@@ -1206,7 +1206,7 @@ export class OneBotAdapter implements PlatformAdapter {
             execFileSync("ffmpeg", [
                 "-hide_banner", "-loglevel", "error",
                 "-i", sourcePath,
-                "-vf", "scale=200:-2:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
+                "-vf", "scale='min(400,iw)':-2:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
                 outPath,
             ], {
                 timeout: 15000,
@@ -1300,7 +1300,7 @@ export class OneBotAdapter implements PlatformAdapter {
     private resizeStickerImageForQq(sourcePath: string): string {
         const stat = statSync(sourcePath);
         const isGif = sourcePath.toLowerCase().endsWith(".gif");
-        const suffix = isGif ? "sticker-anim-w200" : "sticker-w200";
+        const suffix = isGif ? "sticker-anim-w400" : "sticker-w400";
         const hash = createHash("sha1")
             .update(`${sourcePath}:${stat.size}:${stat.mtimeMs}:${suffix}`)
             .digest("hex")
@@ -1308,7 +1308,7 @@ export class OneBotAdapter implements PlatformAdapter {
         const outDir = path.resolve(process.cwd(), "workspace", "Downloads", "other", "qq-converted");
         mkdirSync(outDir, { recursive: true });
         const outExt = isGif ? ".gif" : ".png";
-        const outPath = path.join(outDir, `${path.basename(sourcePath, path.extname(sourcePath))}_${hash}_w200${outExt}`);
+        const outPath = path.join(outDir, `${path.basename(sourcePath, path.extname(sourcePath))}_${hash}_w400${outExt}`);
         if (existsSync(outPath)) {
             return outPath;
         }
@@ -1318,7 +1318,7 @@ export class OneBotAdapter implements PlatformAdapter {
                 execFileSync("ffmpeg", [
                     "-hide_banner", "-loglevel", "error",
                     "-i", sourcePath,
-                    "-vf", "scale=200:-2:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
+                    "-vf", "scale='min(400,iw)':-2:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
                     outPath,
                 ], {
                     timeout: 15000,
@@ -1329,7 +1329,7 @@ export class OneBotAdapter implements PlatformAdapter {
                 execFileSync("ffmpeg", [
                     "-hide_banner", "-loglevel", "error",
                     "-i", sourcePath,
-                    "-vf", "scale=200:-2",
+                    "-vf", "scale='min(400,iw)':-2",
                     "-frames:v", "1",
                     outPath,
                 ], {
